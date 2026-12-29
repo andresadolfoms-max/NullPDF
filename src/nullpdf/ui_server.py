@@ -2,27 +2,42 @@
 
 from __future__ import annotations
 
+import atexit
 import io
+import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import tempfile
 import threading
 import webbrowser
-from pathlib import Path
+from contextlib import asynccontextmanager
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote
 
+import pikepdf
+import pypdfium2 as pdfium
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from nullpdf import __version__, get_resource_path
+from nullpdf import EncryptedPDFError, __version__, get_resource_path
 from nullpdf.detectors import scan_pdf
 from nullpdf.models import Plan, RedactionBox, RedactionStyle
 from nullpdf.redactor import apply_redactions, render_page_image
-from nullpdf.rules_engine import discover_all_rule_packs, merge_terms
+from nullpdf.rules_engine import (
+    BASE_RULE_PACK,
+    discover_all_rule_packs,
+    load_rule_file,
+    merge_terms,
+    resolve_rule_spec,
+)
+
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
 
 _CSP_HEADER = (
     "default-src 'self'; "
@@ -35,8 +50,9 @@ _CSP_HEADER = (
 
 
 def _sanitize_download_filename(name: str) -> str:
-    """Allowlist-sanitize a filename for safe use in Content-Disposition."""
-    cleaned = re.sub(r"[^A-Za-z0-9._\- ]+", "_", name).strip(" .")
+    """Strip directory traversal and allowlist-sanitize a filename for Content-Disposition."""
+    base = PurePosixPath((name or "").replace("\\", "/")).name
+    cleaned = re.sub(r"[^A-Za-z0-9._\- ]+", "_", base).strip(" .")
     if not cleaned:
         return "redacted.pdf"
     if not cleaned.lower().endswith(".pdf"):
@@ -91,8 +107,35 @@ def _discover_available_packs(
     return packs, path_map
 
 
+def _resolve_initial_pack_names(
+    rule_specs: list[str] | None,
+    *,
+    include_defaults: bool,
+) -> list[str]:
+    """Determine initial enabled rule pack names without scanning a PDF."""
+    names: list[str] = []
+    seen: set[Path] = set()
+
+    def _add(spec: str) -> None:
+        resolved = resolve_rule_spec(spec).resolve()
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        pack_name, _ = load_rule_file(resolved)
+        names.append(pack_name)
+
+    if include_defaults:
+        try:
+            _add(BASE_RULE_PACK)
+        except FileNotFoundError:
+            pass
+    for spec in rule_specs or []:
+        _add(spec)
+    return names
+
+
 def create_ui_app(
-    input_pdf: Path,
+    input_pdf: Path | None = None,
     *,
     output_pdf: Path | None = None,
     rule_specs: list[str] | None = None,
@@ -106,37 +149,68 @@ def create_ui_app(
     rasterize_all: bool = False,
     paranoid: bool = False,
     allowed_port: int | None = None,
+    max_upload_bytes: int = MAX_UPLOAD_BYTES,
 ) -> FastAPI:
-    """Create the local-only FastAPI app for inspecting and redacting `input_pdf`."""
-    input_pdf = Path(input_pdf).resolve()
-    if not input_pdf.exists():
-        raise FileNotFoundError(f"Input PDF not found: {input_pdf}")
-    if output_pdf is not None and Path(output_pdf).resolve() == input_pdf:
-        raise ValueError("Refusing to overwrite input PDF in-place.")
+    """Create the local-only FastAPI app for inspecting and redacting PDFs.
 
+    When `input_pdf` is omitted, starts in drag-and-drop selector mode using an isolated
+    session temporary directory cleaned up on exit.
+    """
     initial_terms = merge_terms(terms, terms_files)
-    initial_plan: Plan = scan_pdf(
-        input_pdf,
-        rule_specs=rule_specs,
-        terms=initial_terms,
-        regexes=regexes,
-        include_defaults=include_defaults,
-        plugin_path=plugin_path,
-    )
+    active_pdf: Path | None = None
+    active_display_name: str | None = None
+    active_is_uploaded = False
+    active_output_pdf: Path | None = None
+    active_plan: Plan | None = None
+    initial_rules_applied: list[str] = []
+    initial_meta_findings: list[str] = []
+    initial_annot_warnings: list[str] = []
+
+    if input_pdf is not None:
+        resolved_in = Path(input_pdf).resolve()
+        if not resolved_in.exists():
+            raise FileNotFoundError(f"Input PDF not found: {resolved_in}")
+        if output_pdf is not None and Path(output_pdf).resolve() == resolved_in:
+            raise ValueError("Refusing to overwrite input PDF in-place.")
+        active_plan = scan_pdf(
+            resolved_in,
+            rule_specs=rule_specs,
+            terms=initial_terms,
+            regexes=regexes,
+            include_defaults=include_defaults,
+            plugin_path=plugin_path,
+        )
+        active_pdf = resolved_in
+        active_display_name = _sanitize_download_filename(resolved_in.name)
+        active_output_pdf = Path(output_pdf).resolve() if output_pdf is not None else None
+        initial_rules_applied = list(active_plan.rules_applied)
+        initial_meta_findings = list(active_plan.metadata_findings)
+        initial_annot_warnings = list(active_plan.annotation_warnings)
+    else:
+        initial_rules_applied = _resolve_initial_pack_names(
+            rule_specs, include_defaults=include_defaults
+        )
 
     session_token = secrets.token_urlsafe(24)
     csp_nonce = secrets.token_urlsafe(24)
     page_cache: dict[int, bytes] = {}
     downloads: dict[str, tuple[str, bytes]] = {}
     cache_lock = threading.Lock()
-    current_plan_state: dict[str, Any] = {
-        "rules_applied": list(initial_plan.rules_applied),
-        "metadata_findings": list(initial_plan.metadata_findings),
-        "annotation_warnings": list(initial_plan.annotation_warnings),
+    session_tmp_root: Path | None = None
+
+    doc_state: dict[str, Any] = {
+        "pdf_path": active_pdf,
+        "display_name": active_display_name,
+        "is_uploaded": active_is_uploaded,
+        "output_pdf": active_output_pdf,
+        "plan": active_plan,
+        "rules_applied": list(initial_rules_applied),
+        "metadata_findings": list(initial_meta_findings),
+        "annotation_warnings": list(initial_annot_warnings),
         "terms": list(initial_terms),
     }
     available_packs, pack_path_map = _discover_available_packs(
-        rule_specs, initial_plan.rules_applied
+        rule_specs, initial_rules_applied
     )
 
     if allowed_port is not None:
@@ -163,7 +237,45 @@ def create_ui_app(
         raise FileNotFoundError(f"UI asset not found: {html_path}")
     raw_html = html_path.read_text(encoding="utf-8")
 
-    app = FastAPI(title="NullPDF Local UI", docs_url=None, redoc_url=None, openapi_url=None)
+    def _ensure_session_dir() -> Path:
+        nonlocal session_tmp_root
+        with cache_lock:
+            if session_tmp_root is None or not session_tmp_root.exists():
+                session_tmp_root = Path(tempfile.mkdtemp(prefix="nullpdf_session_"))
+            return session_tmp_root
+
+    def cleanup_session() -> None:
+        nonlocal session_tmp_root
+        with cache_lock:
+            root = session_tmp_root
+            session_tmp_root = None
+            page_cache.clear()
+            downloads.clear()
+            if doc_state["is_uploaded"]:
+                doc_state["pdf_path"] = None
+                doc_state["is_uploaded"] = False
+                doc_state["plan"] = None
+        if root is not None and root.exists():
+            shutil.rmtree(root, ignore_errors=True)
+
+    atexit.register(cleanup_session)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            cleanup_session()
+
+    app = FastAPI(
+        title="NullPDF Local UI",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+    app.state.cleanup_session = cleanup_session
+    app.state.get_session_dir = lambda: session_tmp_root
 
     def _attach_security_headers(response: Response) -> Response:
         response.headers["Content-Security-Policy"] = csp_header
@@ -178,6 +290,54 @@ def create_ui_app(
     def _require_token(x_nullpdf_token: str | None) -> None:
         if not x_nullpdf_token or not secrets.compare_digest(x_nullpdf_token, session_token):
             raise HTTPException(status_code=403, detail="Token de sesion invalido o faltante")
+
+    def _build_info_payload() -> dict[str, Any]:
+        with cache_lock:
+            plan: Plan | None = doc_state["plan"]
+            display_name: str | None = doc_state["display_name"]
+            out_pdf: Path | None = doc_state["output_pdf"]
+            rules_applied = list(doc_state["rules_applied"])
+            meta_findings = list(doc_state["metadata_findings"])
+            annot_warnings = list(doc_state["annotation_warnings"])
+            active_terms = list(doc_state["terms"])
+            packs_copy = [dict(p) for p in available_packs]
+
+        has_doc = plan is not None and display_name is not None
+        if not has_doc:
+            default_out: str | None = None
+        elif out_pdf is not None:
+            default_out = _sanitize_download_filename(out_pdf.name)
+        else:
+            default_out = _sanitize_download_filename(f"{Path(display_name).stem}.redacted.pdf")
+
+        return {
+            "has_document": has_doc,
+            "version": __version__,
+            "filename": display_name,
+            "output_name": default_out,
+            "save_to_disk": bool(has_doc and out_pdf is not None),
+            "page_count": len(plan.pages) if plan is not None else 0,
+            "pages": [p.model_dump() for p in plan.pages] if plan is not None else [],
+            "rules_applied": rules_applied,
+            "available_packs": packs_copy,
+            "terms": active_terms,
+            "metadata_findings": meta_findings,
+            "annotation_warnings": annot_warnings,
+            "defaults": {
+                "keep_links": keep_links,
+                "rasterize_all": rasterize_all,
+                "paranoid": paranoid,
+            },
+            "boxes": [b.model_dump() for b in plan.boxes] if plan is not None else [],
+        }
+
+    def _selected_pack_specs_snapshot() -> list[str]:
+        with cache_lock:
+            return [
+                str(pack_path_map[p["id"]])
+                for p in available_packs
+                if p["enabled"] and p["id"] in pack_path_map
+            ]
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
@@ -212,35 +372,106 @@ def create_ui_app(
     @app.get("/api/info")
     def get_info(x_nullpdf_token: str | None = Header(default=None)) -> dict[str, Any]:
         _require_token(x_nullpdf_token)
-        default_out = (
-            Path(output_pdf).name
-            if output_pdf is not None
-            else f"{input_pdf.stem}.redacted.pdf"
-        )
+        return _build_info_payload()
+
+    @app.post("/api/load")
+    async def load_pdf_from_ui(
+        request: Request,
+        x_nullpdf_token: str | None = Header(default=None),
+        x_nullpdf_filename: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _require_token(x_nullpdf_token)
+
+        content_length_hdr = request.headers.get("content-length")
+        if content_length_hdr is not None:
+            try:
+                declared_len = int(content_length_hdr)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Content-Length inválido.") from exc
+            if declared_len < 0:
+                raise HTTPException(status_code=400, detail="Content-Length inválido.")
+            if declared_len > max_upload_bytes:
+                limit_mb = max_upload_bytes / (1024 * 1024)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"El archivo supera el límite máximo permitido ({limit_mb:.0f} MB).",
+                )
+
+        body = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(body) + len(chunk) > max_upload_bytes:
+                limit_mb = max_upload_bytes / (1024 * 1024)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"El archivo supera el límite máximo permitido ({limit_mb:.0f} MB).",
+                )
+            body.extend(chunk)
+
+        if not body:
+            raise HTTPException(status_code=400, detail="El archivo está vacío.")
+        if bytes(body[:5]) != b"%PDF-":
+            raise HTTPException(
+                status_code=400,
+                detail="El archivo no es un PDF válido (falta encabezado %PDF-).",
+            )
+
+        raw_name = unquote(x_nullpdf_filename) if x_nullpdf_filename else "documento.pdf"
+        safe_name = _sanitize_download_filename(raw_name)
+
+        tmp_dir = _ensure_session_dir()
+        new_tmp_path = tmp_dir / f"upload_{secrets.token_hex(12)}.pdf"
+        try:
+            new_tmp_path.write_bytes(body)
+        except OSError as exc:
+            new_tmp_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=500, detail="No se pudo almacenar el PDF temporalmente."
+            ) from exc
+
+        selected_specs = _selected_pack_specs_snapshot()
         with cache_lock:
-            rules_applied = list(current_plan_state["rules_applied"])
-            meta_findings = list(current_plan_state["metadata_findings"])
-            annot_warnings = list(current_plan_state["annotation_warnings"])
-            active_terms = list(current_plan_state["terms"])
-        return {
-            "version": __version__,
-            "filename": input_pdf.name,
-            "output_name": default_out,
-            "save_to_disk": output_pdf is not None,
-            "page_count": len(initial_plan.pages),
-            "pages": [p.model_dump() for p in initial_plan.pages],
-            "rules_applied": rules_applied,
-            "available_packs": available_packs,
-            "terms": active_terms,
-            "metadata_findings": meta_findings,
-            "annotation_warnings": annot_warnings,
-            "defaults": {
-                "keep_links": keep_links,
-                "rasterize_all": rasterize_all,
-                "paranoid": paranoid,
-            },
-            "boxes": [b.model_dump() for b in initial_plan.boxes],
-        }
+            active_terms = list(doc_state["terms"])
+
+        try:
+            scanned = scan_pdf(
+                new_tmp_path,
+                rule_specs=selected_specs,
+                terms=active_terms,
+                regexes=regexes,
+                include_defaults=False,
+                plugin_path=plugin_path,
+            )
+        except EncryptedPDFError as exc:
+            new_tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (pikepdf.PdfError, pdfium.PdfiumError, ValueError, OSError, Exception) as exc:
+            new_tmp_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=400,
+                detail="No se pudo leer el PDF (archivo dañado o formato no soportado).",
+            ) from exc
+
+        old_temp: Path | None = None
+        with cache_lock:
+            if doc_state["is_uploaded"] and isinstance(doc_state["pdf_path"], Path):
+                old_temp = doc_state["pdf_path"]
+            doc_state["pdf_path"] = new_tmp_path
+            doc_state["display_name"] = safe_name
+            doc_state["is_uploaded"] = True
+            doc_state["output_pdf"] = None
+            doc_state["plan"] = scanned
+            doc_state["rules_applied"] = list(scanned.rules_applied)
+            doc_state["metadata_findings"] = list(scanned.metadata_findings)
+            doc_state["annotation_warnings"] = list(scanned.annotation_warnings)
+            page_cache.clear()
+            downloads.clear()
+
+        if old_temp is not None and old_temp != new_tmp_path:
+            old_temp.unlink(missing_ok=True)
+
+        return JSONResponse(_build_info_payload())
 
     @app.post("/api/rescan")
     def rescan_from_ui(
@@ -249,6 +480,16 @@ def create_ui_app(
     ) -> JSONResponse:
         _require_token(x_nullpdf_token)
 
+        with cache_lock:
+            current_pdf: Path | None = doc_state["pdf_path"]
+            if current_pdf is None:
+                raise HTTPException(status_code=400, detail="No hay ningún PDF cargado.")
+            active_terms = (
+                merge_terms(payload.terms)
+                if payload.terms is not None
+                else list(doc_state["terms"])
+            )
+
         selected_specs: list[str] = []
         for pack_id in payload.enabled_packs:
             p = pack_path_map.get(pack_id)
@@ -256,15 +497,8 @@ def create_ui_app(
                 raise HTTPException(status_code=400, detail=f"Pack de reglas desconocido: {pack_id}")
             selected_specs.append(str(p))
 
-        with cache_lock:
-            active_terms = (
-                merge_terms(payload.terms)
-                if payload.terms is not None
-                else list(current_plan_state["terms"])
-            )
-
         rescanned = scan_pdf(
-            input_pdf,
+            current_pdf,
             rule_specs=selected_specs,
             terms=active_terms,
             regexes=regexes,
@@ -272,10 +506,11 @@ def create_ui_app(
             plugin_path=plugin_path,
         )
         with cache_lock:
-            current_plan_state["rules_applied"] = list(rescanned.rules_applied)
-            current_plan_state["metadata_findings"] = list(rescanned.metadata_findings)
-            current_plan_state["annotation_warnings"] = list(rescanned.annotation_warnings)
-            current_plan_state["terms"] = list(active_terms)
+            doc_state["plan"] = rescanned
+            doc_state["rules_applied"] = list(rescanned.rules_applied)
+            doc_state["metadata_findings"] = list(rescanned.metadata_findings)
+            doc_state["annotation_warnings"] = list(rescanned.annotation_warnings)
+            doc_state["terms"] = list(active_terms)
             selected_set = set(payload.enabled_packs)
             for item in available_packs:
                 item["enabled"] = item["id"] in selected_set
@@ -296,17 +531,22 @@ def create_ui_app(
         x_nullpdf_token: str | None = Header(default=None),
     ) -> Response:
         _require_token(x_nullpdf_token)
-        if page_num < 1 or page_num > len(initial_plan.pages):
-            raise HTTPException(status_code=404, detail="Pagina fuera de rango")
         with cache_lock:
+            current_pdf: Path | None = doc_state["pdf_path"]
+            plan: Plan | None = doc_state["plan"]
+            if current_pdf is None or plan is None:
+                raise HTTPException(status_code=400, detail="No hay ningún PDF cargado.")
+            if page_num < 1 or page_num > len(plan.pages):
+                raise HTTPException(status_code=404, detail="Pagina fuera de rango")
             cached = page_cache.get(page_num)
         if cached is None:
-            img, _, _ = render_page_image(input_pdf, page_num, dpi=preview_dpi)
+            img, _, _ = render_page_image(current_pdf, page_num, dpi=preview_dpi)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             cached = buf.getvalue()
             with cache_lock:
-                page_cache[page_num] = cached
+                if doc_state["pdf_path"] == current_pdf:
+                    page_cache[page_num] = cached
         return Response(content=cached, media_type="image/png")
 
     @app.post("/api/apply")
@@ -317,16 +557,23 @@ def create_ui_app(
         _require_token(x_nullpdf_token)
 
         with cache_lock:
-            active_rules_applied = list(current_plan_state["rules_applied"])
-            active_terms = list(current_plan_state["terms"])
-        updated_plan = initial_plan.model_copy(
+            current_pdf: Path | None = doc_state["pdf_path"]
+            display_name: str | None = doc_state["display_name"]
+            out_pdf: Path | None = doc_state["output_pdf"]
+            plan: Plan | None = doc_state["plan"]
+            if current_pdf is None or plan is None or display_name is None:
+                raise HTTPException(status_code=400, detail="No hay ningún PDF cargado.")
+            active_rules_applied = list(doc_state["rules_applied"])
+            active_terms = list(doc_state["terms"])
+
+        updated_plan = plan.model_copy(
             update={"boxes": payload.boxes, "rules_applied": active_rules_applied}
         )
 
-        if output_pdf is not None:
-            target_path = Path(output_pdf).resolve()
+        if out_pdf is not None:
+            target_path = Path(out_pdf).resolve()
             result = apply_redactions(
-                input_pdf,
+                current_pdf,
                 target_path,
                 plan=updated_plan,
                 terms=active_terms,
@@ -340,13 +587,16 @@ def create_ui_app(
                 paranoid=payload.paranoid,
             )
             pdf_bytes = target_path.read_bytes()
-            saved_to = str(target_path)
+            saved_to: str | None = str(target_path)
             download_name = _sanitize_download_filename(target_path.name)
         else:
             with tempfile.TemporaryDirectory(prefix="nullpdf_ui_") as tmp_dir:
-                target_path = Path(tmp_dir) / f"{input_pdf.stem}.redacted.pdf"
+                download_name = _sanitize_download_filename(
+                    f"{Path(display_name).stem}.redacted.pdf"
+                )
+                target_path = Path(tmp_dir) / download_name
                 result = apply_redactions(
-                    input_pdf,
+                    current_pdf,
                     target_path,
                     plan=updated_plan,
                     terms=active_terms,
@@ -361,11 +611,9 @@ def create_ui_app(
                 )
                 pdf_bytes = target_path.read_bytes()
             saved_to = None
-            download_name = _sanitize_download_filename(f"{input_pdf.stem}.redacted.pdf")
 
         dl_token = secrets.token_urlsafe(16)
         with cache_lock:
-            # Keep only recent outputs in memory
             if len(downloads) >= 5:
                 oldest = next(iter(downloads))
                 del downloads[oldest]
@@ -404,7 +652,7 @@ def create_ui_app(
 
 
 def run_ui_server(
-    input_pdf: Path,
+    input_pdf: Path | None = None,
     *,
     output_pdf: Path | None = None,
     rule_specs: list[str] | None = None,
@@ -430,7 +678,7 @@ def run_ui_server(
     try:
         app = create_ui_app(
             input_pdf,
-            output_pdf=output_pdf,
+            output_pdf=output_pdf if input_pdf is not None else None,
             rule_specs=rule_specs,
             terms=terms,
             terms_files=terms_files,
@@ -448,9 +696,12 @@ def run_ui_server(
         raise
 
     url = f"http://127.0.0.1:{actual_port}/"
-    print(f"NullPDF UI local activa en: {url} (solo 127.0.0.1, Ctrl+C para cerrar)")
+    mode_label = "modo selector (arrastra un PDF en el navegador)" if input_pdf is None else input_pdf.name
+    print(f"NullPDF {__version__} — UI local activa en: {url}", flush=True)
+    print(f"Modo: {mode_label} (solo 127.0.0.1, 100% offline)", flush=True)
+    print("Cierra esta ventana o presiona Ctrl+C para detener NullPDF y limpiar temporales.", flush=True)
 
-    if open_browser:
+    if open_browser and not os.environ.get("NULLPDF_NO_BROWSER"):
         timer = threading.Timer(0.35, lambda: webbrowser.open(url))
         timer.daemon = True
         timer.start()
@@ -462,7 +713,10 @@ def run_ui_server(
         server.should_exit = True
 
     try:
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        sigs = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):
+            sigs.append(signal.SIGBREAK)
+        for sig in sigs:
             signal.signal(sig, _graceful_shutdown)
     except (ValueError, OSError):
         pass
@@ -471,3 +725,4 @@ def run_ui_server(
         server.run(sockets=[sock])
     finally:
         sock.close()
+        app.state.cleanup_session()

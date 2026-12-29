@@ -8,7 +8,7 @@ root = Path(SPECPATH)
 
 datas = [
     (str(root / "rules"), "rules"),
-    (str(root / "assets"), "assets"),
+    (str(root / "assets" / "ui.html"), "assets"),
 ]
 binaries = []
 hiddenimports = [

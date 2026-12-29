@@ -21,7 +21,7 @@ from nullpdf.verifier import verify_pdf
 app = typer.Typer(
     name="nullpdf",
     help="NullPDF — Censurador destructivo y verificable de PDFs (100% offline).",
-    no_args_is_help=True,
+    invoke_without_command=True,
 )
 rules_app = typer.Typer(
     help="Inspeccionar paquetes de reglas YAML integrados y de usuario.",
@@ -37,14 +37,20 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
 def main(
+    ctx: typer.Context,
     version: Annotated[
         Optional[bool],
         typer.Option("--version", "-V", callback=_version_callback, is_eager=True, help="Mostrar version."),
     ] = None,
 ) -> None:
-    """CLI principal de NullPDF."""
+    """CLI principal de NullPDF (sin argumentos abre la interfaz local en modo selector)."""
+    if ctx.invoked_subcommand is None:
+        try:
+            run_ui_server(input_pdf=None, open_browser=True)
+        except KeyboardInterrupt:
+            console.print("\n[dim]Servidor UI cerrado correctamente.[/dim]")
 
 
 @app.command()
@@ -332,7 +338,14 @@ def verify(
 
 @app.command()
 def ui(
-    input_pdf: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="PDF de entrada a revisar.")],
+    input_pdf: Annotated[
+        Optional[Path],
+        typer.Argument(
+            exists=True,
+            dir_okay=False,
+            help="PDF de entrada opcional (si se omite, abre el selector drag-and-drop).",
+        ),
+    ] = None,
     output: Annotated[
         Optional[Path],
         typer.Option("--output", "-o", help="Ruta opcional para guardar directamente el PDF censurado."),
@@ -392,14 +405,14 @@ def ui(
     ] = False,
 ) -> None:
     """Abre el selector visual local (127.0.0.1) para revisar cajas y dibujar censuras manuales."""
-    if output is not None and input_pdf.resolve() == output.resolve():
+    if input_pdf is not None and output is not None and input_pdf.resolve() == output.resolve():
         console.print("[red]Error:[/red] No se permite modificar el PDF original in-place.")
         raise typer.Exit(code=1)
 
     try:
         run_ui_server(
             input_pdf,
-            output_pdf=output,
+            output_pdf=output if input_pdf is not None else None,
             rule_specs=rules,
             terms=terms,
             terms_files=terms_file,
