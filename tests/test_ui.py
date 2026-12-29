@@ -5,9 +5,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pikepdf
 import pytest
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
+import nullpdf.cli as cli_mod
 from nullpdf.ui_server import _sanitize_download_filename, create_ui_app
 from nullpdf.verifier import verify_pdf
 from tests.fixtures_gen import SYNTHETIC_EMAIL, generate_all_fixtures
@@ -299,3 +302,213 @@ def test_ui_all_packs_manual_mode_and_live_terms_rescan(
     info_tf = client_tf.get("/api/info", headers={"X-NullPDF-Token": tok_tf}).json()
     assert info_tf["terms"] == ["DOCUMENTO DE PRUEBA"]
     assert any(b["rule"].startswith("term:") for b in info_tf["boxes"])
+
+
+def test_cli_no_args_and_ui_no_path_launch_selector(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    def _fake_run_ui_server(input_pdf: Path | None = None, **kwargs: object) -> None:
+        calls.append({"input_pdf": input_pdf, **kwargs})
+
+    monkeypatch.setattr(cli_mod, "run_ui_server", _fake_run_ui_server)
+    runner = CliRunner()
+
+    r_bare = runner.invoke(cli_mod.app, [])
+    assert r_bare.exit_code == 0, r_bare.output
+    assert len(calls) == 1
+    assert calls[0]["input_pdf"] is None
+    assert calls[0]["open_browser"] is True
+
+    r_ui = runner.invoke(cli_mod.app, ["ui"])
+    assert r_ui.exit_code == 0, r_ui.output
+    assert len(calls) == 2
+    assert calls[1]["input_pdf"] is None
+    assert calls[1]["output_pdf"] is None
+
+    # --version and --help must NOT launch the UI server
+    r_ver = runner.invoke(cli_mod.app, ["--version"])
+    assert r_ver.exit_code == 0
+    assert "NullPDF" in r_ver.output
+    r_help = runner.invoke(cli_mod.app, ["--help"])
+    assert r_help.exit_code == 0
+    assert len(calls) == 2
+
+
+def test_ui_selector_mode_security_and_validation(
+    fixtures: dict[str, Path], tmp_path: Path
+) -> None:
+    app = create_ui_app(None, allowed_port=54321, max_upload_bytes=1024)
+    with TestClient(app) as client:
+        host_hdr = {"Host": "127.0.0.1:54321"}
+        root = client.get("/", headers=host_hdr)
+        assert root.status_code == 200
+        csp = root.headers.get("content-security-policy", "")
+        m_nonce = re.search(r"script-src 'nonce-([^']+)'", csp)
+        assert m_nonce and "script-src 'unsafe-inline'" not in csp
+        html = root.text
+        assert "http://" not in html and "https://" not in html
+        assert 'id="dropzoneView"' in html
+        assert 'id="selectPdfBtn"' in html
+        assert 'id="openOtherBtn"' in html
+        token = _extract_session_token(html)
+        auth = {**host_hdr, "X-NullPDF-Token": token}
+
+        # Initial state has no document loaded
+        info = client.get("/api/info", headers=auth).json()
+        assert info["has_document"] is False
+        assert info["page_count"] == 0
+        assert info["filename"] is None
+        packs = {p["id"]: p for p in info["available_packs"]}
+        assert packs["global_pii"]["enabled"] is True
+
+        # Endpoints requiring a loaded PDF return 400
+        assert client.get("/api/page/1.png", headers=auth).status_code == 400
+        assert client.post("/api/rescan", headers=auth, json={"enabled_packs": []}).status_code == 400
+        assert client.post("/api/apply", headers=auth, json={"boxes": []}).status_code == 400
+
+        valid_pdf_bytes = fixtures["pii_standard"].read_bytes()
+
+        # Token & origin/host/fetch-site defenses on POST /api/load
+        assert client.post("/api/load", headers=host_hdr, content=valid_pdf_bytes).status_code == 403
+        assert (
+            client.post(
+                "/api/load",
+                headers={**host_hdr, "X-NullPDF-Token": "wrong"},
+                content=valid_pdf_bytes,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/load",
+                headers={"Host": "evil.com:54321", "X-NullPDF-Token": token},
+                content=valid_pdf_bytes,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/load",
+                headers={**auth, "Origin": "https://evil.com"},
+                content=valid_pdf_bytes,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/load",
+                headers={**auth, "Sec-Fetch-Site": "cross-site"},
+                content=valid_pdf_bytes,
+            ).status_code
+            == 403
+        )
+
+        # Size limit enforcement (413)
+        r_big = client.post("/api/load", headers=auth, content=b"%PDF-" + b"0" * 2048)
+        assert r_big.status_code == 413
+
+        # Empty and non-PDF rejection (400)
+        assert client.post("/api/load", headers=auth, content=b"").status_code == 400
+        assert client.post("/api/load", headers=auth, content=b"not a pdf file").status_code == 400
+
+    # Encrypted & corrupt PDFs on a server with normal upload size
+    app2 = create_ui_app(None)
+    with TestClient(app2) as client2:
+        token2 = _extract_session_token(client2.get("/").text)
+        auth2 = {"X-NullPDF-Token": token2}
+
+        enc_path = tmp_path / "encrypted_upload.pdf"
+        with pikepdf.open(fixtures["pii_standard"]) as src:
+            src.save(
+                enc_path,
+                encryption=pikepdf.Encryption(user="secret123", owner="owner456", R=6),
+            )
+        r_enc = client2.post("/api/load", headers=auth2, content=enc_path.read_bytes())
+        assert r_enc.status_code == 400
+        assert "contraseña" in r_enc.json()["detail"].lower()
+
+        # Corrupt PDF with valid magic bytes must fail cleanly without crashing server
+        r_bad = client2.post("/api/load", headers=auth2, content=b"%PDF-1.7\ngarbage-not-real")
+        assert r_bad.status_code == 400
+
+        sess_dir = app2.state.get_session_dir()
+        if sess_dir is not None and sess_dir.exists():
+            assert list(sess_dir.glob("*.pdf")) == []
+
+
+def test_ui_selector_full_flow_reload_and_temp_cleanup(
+    fixtures: dict[str, Path], tmp_path: Path
+) -> None:
+    assert _sanitize_download_filename("../../secret\\report.pdf") == "report.pdf"
+
+    app = create_ui_app(None)
+    session_dir: Path | None = None
+    with TestClient(app) as client:
+        token = _extract_session_token(client.get("/").text)
+        auth = {"X-NullPDF-Token": token}
+
+        # Load first PDF with path-traversal filename
+        r_load1 = client.post(
+            "/api/load",
+            headers={**auth, "X-NullPDF-Filename": "../../evil%20%22report%22.pdf"},
+            content=fixtures["pii_standard"].read_bytes(),
+        )
+        assert r_load1.status_code == 200, r_load1.text
+        data1 = r_load1.json()
+        assert data1["has_document"] is True
+        assert data1["page_count"] == 1
+        assert ".." not in data1["filename"]
+        assert "/" not in data1["filename"] and "\\" not in data1["filename"]
+        assert data1["save_to_disk"] is False
+
+        session_dir = app.state.get_session_dir()
+        assert session_dir is not None and session_dir.exists()
+        assert str(session_dir) not in r_load1.text
+        uploaded_files_1 = list(session_dir.glob("upload_*.pdf"))
+        assert len(uploaded_files_1) == 1
+        first_tmp = uploaded_files_1[0]
+
+        # /api/info and /api/page/1.png reflect loaded doc
+        info1 = client.get("/api/info", headers=auth).json()
+        assert info1["has_document"] is True
+        assert info1["page_count"] == 1
+        png1 = client.get("/api/page/1.png", headers=auth)
+        assert png1.status_code == 200
+        assert png1.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # Apply redaction -> delivered exclusively via /api/download/<dl_token>
+        r_apply = client.post(
+            "/api/apply",
+            headers=auth,
+            json={"boxes": info1["boxes"], "style": "ink-saver", "attest": False},
+        )
+        assert r_apply.status_code == 200, r_apply.text
+        app_data = r_apply.json()
+        assert app_data["passed"] is True
+        assert app_data["saved_to"] is None
+        assert str(session_dir) not in r_apply.text
+
+        dl = client.get(app_data["download_url"])
+        assert dl.status_code == 200
+        assert dl.headers["content-type"] == "application/pdf"
+        assert b"nullpdf" not in dl.content.lower()
+        out_pdf = tmp_path / "selector_out.pdf"
+        out_pdf.write_bytes(dl.content)
+        assert verify_pdf(out_pdf, terms=[SYNTHETIC_EMAIL]).passed is True
+
+        # Reload with a second PDF -> previous temp file must be deleted
+        r_load2 = client.post(
+            "/api/load",
+            headers={**auth, "X-NullPDF-Filename": "five.pdf"},
+            content=fixtures["five_pages"].read_bytes(),
+        )
+        assert r_load2.status_code == 200, r_load2.text
+        assert r_load2.json()["page_count"] == 5
+        assert not first_tmp.exists()
+        uploaded_files_2 = list(session_dir.glob("upload_*.pdf"))
+        assert len(uploaded_files_2) == 1
+        assert uploaded_files_2[0] != first_tmp
+
+    # Exiting lifespan must delete entire session temporary directory
+    assert session_dir is not None
+    assert not session_dir.exists()
