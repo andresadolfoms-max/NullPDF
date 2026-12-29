@@ -1,0 +1,29 @@
+name: global_pii
+version: "1.0"
+description: "Reglas globales de informacion personal identificable (PII)"
+rules:
+  - id: email
+    description: "Direcciones de correo electronico"
+    pattern: '[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}'
+    label: "[EMAIL]"
+    join_linebreaks: true
+
+  - id: credit_card
+    description: "Tarjetas de pago validadas con algoritmo de Luhn (13-19 digitos)"
+    pattern: '(?<!\d)(?:\d[ \-]?){12,18}\d(?!\d)'
+    validator: luhn
+    label: "[TARJETA]"
+    join_linebreaks: false
+
+  - id: phone
+    description: "Numeros telefonicos internacionales y locales"
+    pattern: '(?:(?:\+|00)\d{1,3}[\s.\-]?)?(?:\(?\d{2,4}\)?[\s.\-])\d{3,4}[\s.\-]\d{3,4}(?!\d)'
+    label: "[TELEFONO]"
+    join_linebreaks: false
+
+  - id: iban
+    description: "Codigos IBAN validados con ISO 7064 mod 97-10"
+    pattern: '\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30}\b'
+    validator: iban
+    label: "[IBAN]"
+    join_linebreaks: false

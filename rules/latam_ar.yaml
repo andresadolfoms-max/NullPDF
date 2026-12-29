@@ -1,0 +1,23 @@
+name: latam_ar
+version: "1.0"
+description: "Reglas de identificadores personales y fiscales para Argentina"
+rules:
+  - id: cuit_cuil
+    description: "CUIT/CUIL argentino validado con digito verificador mod 11"
+    pattern: '(?<!\d)(?:20|23|24|27|30|33|34)[\- ]?\d{8}[\- ]?\d(?!\d)'
+    validator: mod11_ar
+    label: "[CUIT]"
+    join_linebreaks: false
+
+  - id: dni_ar
+    description: "DNI argentino (requiere palabra clave de contexto cercana)"
+    pattern: '(?<!\d)\d{1,2}\.?\d{3}\.?\d{3}(?!\d)'
+    near_keywords:
+      - "DNI"
+      - "D.N.I."
+      - "Documento"
+      - "Doc."
+      - "Doc"
+    window_chars: 30
+    label: "[DNI]"
+    join_linebreaks: false
