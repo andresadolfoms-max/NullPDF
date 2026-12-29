@@ -14,6 +14,7 @@ from nullpdf import EncryptedPDFError, __version__
 from nullpdf.detectors import scan_pdf
 from nullpdf.models import Plan, RedactionStyle
 from nullpdf.redactor import apply_redactions
+from nullpdf.rules_engine import discover_all_rule_packs, get_exe_rules_dir, get_user_rules_dir
 from nullpdf.ui_server import run_ui_server
 from nullpdf.verifier import verify_pdf
 
@@ -22,6 +23,11 @@ app = typer.Typer(
     help="NullPDF — Censurador destructivo y verificable de PDFs (100% offline).",
     no_args_is_help=True,
 )
+rules_app = typer.Typer(
+    help="Inspeccionar paquetes de reglas YAML integrados y de usuario.",
+    no_args_is_help=True,
+)
+app.add_typer(rules_app, name="rules")
 console = Console()
 
 
@@ -56,6 +62,15 @@ def scan(
         Optional[list[str]],
         typer.Option("--terms", "-t", help="Termino(s) literal(es) a detectar."),
     ] = None,
+    terms_file: Annotated[
+        Optional[list[Path]],
+        typer.Option(
+            "--terms-file",
+            exists=True,
+            dir_okay=False,
+            help="Archivo(s) .txt con una palabra/frase por linea (# para comentarios).",
+        ),
+    ] = None,
     regex: Annotated[
         Optional[list[str]],
         typer.Option("--regex", help="Expresion(es) regular(es) personalizada(s)."),
@@ -63,6 +78,10 @@ def scan(
     no_default_rules: Annotated[
         bool,
         typer.Option("--no-default-rules", help="Desactivar reglas globales por defecto (global_pii.yaml)."),
+    ] = False,
+    manual: Annotated[
+        bool,
+        typer.Option("--manual", help="Modo 100% manual sin reglas automaticas (alias de --no-default-rules)."),
     ] = False,
     plugin: Annotated[
         Optional[Path],
@@ -75,8 +94,9 @@ def scan(
             input_pdf,
             rule_specs=rules,
             terms=terms,
+            terms_files=terms_file,
             regexes=regex,
-            include_defaults=not no_default_rules,
+            include_defaults=not (no_default_rules or manual),
             plugin_path=plugin,
         )
     except EncryptedPDFError as exc:
@@ -125,6 +145,15 @@ def apply(
         Optional[list[str]],
         typer.Option("--terms", "-t", help="Termino(s) literal(es) a censurar."),
     ] = None,
+    terms_file: Annotated[
+        Optional[list[Path]],
+        typer.Option(
+            "--terms-file",
+            exists=True,
+            dir_okay=False,
+            help="Archivo(s) .txt con una palabra/frase por linea (# para comentarios).",
+        ),
+    ] = None,
     regex: Annotated[
         Optional[list[str]],
         typer.Option("--regex", help="Expresion(es) regular(es) personalizada(s)."),
@@ -132,6 +161,10 @@ def apply(
     no_default_rules: Annotated[
         bool,
         typer.Option("--no-default-rules", help="Desactivar reglas globales por defecto (global_pii.yaml)."),
+    ] = False,
+    manual: Annotated[
+        bool,
+        typer.Option("--manual", help="Modo 100% manual sin reglas automaticas (alias de --no-default-rules)."),
     ] = False,
     style: Annotated[
         RedactionStyle,
@@ -190,8 +223,9 @@ def apply(
             plan=loaded_plan,
             rule_specs=rules,
             terms=terms,
+            terms_files=terms_file,
             regexes=regex,
-            include_defaults=not no_default_rules,
+            include_defaults=not (no_default_rules or manual),
             plugin_path=plugin,
             style=style,
             dpi=dpi,
@@ -311,6 +345,15 @@ def ui(
         Optional[list[str]],
         typer.Option("--terms", "-t", help="Termino(s) literal(es) a detectar."),
     ] = None,
+    terms_file: Annotated[
+        Optional[list[Path]],
+        typer.Option(
+            "--terms-file",
+            exists=True,
+            dir_okay=False,
+            help="Archivo(s) .txt con una palabra/frase por linea (# para comentarios).",
+        ),
+    ] = None,
     regex: Annotated[
         Optional[list[str]],
         typer.Option("--regex", help="Expresion(es) regular(es) personalizada(s)."),
@@ -318,6 +361,10 @@ def ui(
     no_default_rules: Annotated[
         bool,
         typer.Option("--no-default-rules", help="Desactivar reglas globales por defecto (global_pii.yaml)."),
+    ] = False,
+    manual: Annotated[
+        bool,
+        typer.Option("--manual", help="Abrir en modo 100% manual sin cajas automaticas (alias de --no-default-rules)."),
     ] = False,
     plugin: Annotated[
         Optional[Path],
@@ -355,8 +402,9 @@ def ui(
             output_pdf=output,
             rule_specs=rules,
             terms=terms,
+            terms_files=terms_file,
             regexes=regex,
-            include_defaults=not no_default_rules,
+            include_defaults=not (no_default_rules or manual),
             plugin_path=plugin,
             port=port,
             open_browser=not no_browser,
@@ -369,3 +417,29 @@ def ui(
         raise typer.Exit(code=1)
     except KeyboardInterrupt:
         console.print("\n[dim]Servidor UI cerrado correctamente.[/dim]")
+
+
+@rules_app.command("list")
+def rules_list() -> None:
+    """Lista todos los paquetes de reglas YAML integrados y de usuario."""
+    packs = discover_all_rule_packs(include_templates=True)
+    table = Table(title="Paquetes de reglas disponibles (NullPDF)")
+    table.add_column("Pack", style="bold")
+    table.add_column("Origen")
+    table.add_column("Reglas", justify="right")
+    table.add_column("Descripcion")
+    table.add_column("Ubicacion")
+
+    for p in packs:
+        badge = p.name
+        if p.is_base:
+            badge = f"{p.name} (base)"
+        elif p.is_template:
+            badge = f"{p.name} (plantilla)"
+        table.add_row(badge, p.origin, str(p.rule_count), p.description, str(p.path))
+
+    console.print(table)
+    console.print(f"[dim]Carpeta de reglas de usuario:[/dim] {get_user_rules_dir()}")
+    exe_dir = get_exe_rules_dir()
+    if exe_dir is not None:
+        console.print(f"[dim]Carpeta junto al ejecutable:[/dim] {exe_dir}")

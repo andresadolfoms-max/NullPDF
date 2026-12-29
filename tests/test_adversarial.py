@@ -103,7 +103,7 @@ def test_pii_standard_no_leaks_and_anonymous(fixtures: dict[str, Path], tmp_path
     src_hash = _sha256(src)
     dst = tmp_path / "out_01.pdf"
 
-    _apply_default(src, dst)
+    _apply_default(src, dst, rule_specs=["latam_ar"])
 
     assert _sha256(src) == src_hash, "Original PDF must never be modified in-place"
     secrets = [
@@ -128,7 +128,7 @@ def test_split_email_no_leaks(fixtures: dict[str, Path], tmp_path: Path) -> None
     src = fixtures["split_email"]
     dst = tmp_path / "out_02.pdf"
 
-    _apply_default(src, dst)
+    _apply_default(src, dst, rule_specs=["latam_ar"])
 
     leaks = _attacker_scan_all_layers(
         dst,
@@ -141,7 +141,7 @@ def test_rotated_90_no_leaks_and_visual_masking(fixtures: dict[str, Path], tmp_p
     src = fixtures["rotated_90"]
     dst = tmp_path / "out_03.pdf"
 
-    _apply_default(src, dst, terms=[ROTATED_SECRET])
+    _apply_default(src, dst, rule_specs=["latam_ar"], terms=[ROTATED_SECRET])
 
     leaks = _attacker_scan_all_layers(dst, [ROTATED_EMAIL, ROTATED_CUIT, ROTATED_SECRET])
     assert leaks == [], f"Rotated page leaked: {leaks}"
@@ -151,7 +151,7 @@ def test_hidden_mailto_destroyed(fixtures: dict[str, Path], tmp_path: Path) -> N
     src = fixtures["hidden_mailto"]
     dst = tmp_path / "out_04.pdf"
 
-    _apply_default(src, dst)
+    _apply_default(src, dst, rule_specs=["latam_ar"])
 
     with pikepdf.open(dst) as pdf:
         for page in pdf.pages:
@@ -165,7 +165,7 @@ def test_metadata_and_xmp_purged(fixtures: dict[str, Path], tmp_path: Path) -> N
     src = fixtures["metadata_leak"]
     dst = tmp_path / "out_05.pdf"
 
-    _apply_default(src, dst)
+    _apply_default(src, dst, rule_specs=["latam_ar"])
 
     with pikepdf.open(dst) as pdf:
         assert "/Metadata" not in pdf.Root
@@ -180,7 +180,7 @@ def test_five_pages_hybrid_selective_redaction(fixtures: dict[str, Path], tmp_pa
     src = fixtures["five_pages"]
     dst = tmp_path / "out_06.pdf"
 
-    _apply_default(src, dst)
+    _apply_default(src, dst, rule_specs=["latam_ar"])
 
     leaks = _attacker_scan_all_layers(
         dst,

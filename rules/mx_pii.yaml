@@ -1,0 +1,30 @@
+name: mx_pii
+version: "1.0"
+description: "Mexico: CURP (RENAPO check digit), RFC and CLABE (18-digit checksum)"
+rules:
+  - id: mx_curp
+    description: "CURP mexicana validada con estructura oficial y digito verificador"
+    pattern: '\b[A-Z][AEIOUX][A-Z]{2}\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[HM](?:AS|BC|BS|CC|CS|CH|CL|CM|DF|DG|GT|GR|HG|JC|MC|MN|MS|NT|NL|OC|PL|QT|QR|SP|SL|SR|TC|TS|TL|VZ|YN|ZS|NE)[B-DF-HJ-NP-TV-Z]{3}[0-9A-Z]\d\b'
+    validator: mx_curp
+    label: "[CURP]"
+    join_linebreaks: false
+
+  - id: mx_rfc
+    description: "RFC fiscal mexicano (persona fisica o moral, requiere contexto)"
+    pattern: '\b[A-Z&Ñ]{3,4}\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[A-Z0-9]{3}\b'
+    near_keywords:
+      - "RFC"
+      - "R.F.C."
+      - "SAT"
+      - "Contribuyente"
+      - "Fiscal"
+    window_chars: 35
+    label: "[RFC]"
+    join_linebreaks: false
+
+  - id: mx_clabe
+    description: "CLABE interbancaria mexicana de 18 digitos con digito verificador"
+    pattern: '(?<!\d)\d{18}(?!\d)'
+    validator: mx_clabe
+    label: "[CLABE]"
+    join_linebreaks: false

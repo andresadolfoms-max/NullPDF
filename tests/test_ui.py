@@ -225,3 +225,77 @@ def test_ui_annotation_warnings_exposed(fixtures: dict[str, Path]) -> None:
     info = client.get("/api/info", headers={"X-NullPDF-Token": token}).json()
     assert info["annotation_warnings"]
     assert any("mailto:" in w for w in info["annotation_warnings"])
+
+
+def test_ui_all_packs_manual_mode_and_live_terms_rescan(
+    fixtures: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ext_dir = tmp_path / "ui_user_rules"
+    ext_dir.mkdir()
+    (ext_dir / "custom_ui.yaml").write_text(
+        "name: custom_ui\n"
+        "description: User pack for UI\n"
+        "rules:\n"
+        "  - id: custom_estado\n"
+        "    pattern: 'DOCUMENTO DE PRUEBA'\n"
+        "    label: '[ESTADO]'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NULLPDF_RULES_DIR", str(ext_dir))
+
+    # Default UI: discovers all packs + user pack, checks ONLY global_pii by default
+    app_def = create_ui_app(fixtures["pii_standard"])
+    client_def = TestClient(app_def)
+    tok_def = _extract_session_token(client_def.get("/").text)
+    auth_def = {"X-NullPDF-Token": tok_def}
+    info_def = client_def.get("/api/info", headers=auth_def).json()
+    packs_def = {p["id"]: p for p in info_def["available_packs"]}
+    for expected in ("global_pii", "latam_ar", "es_eu", "us_pii", "br_pii", "mx_pii", "dev_secrets", "finance_general", "custom_ui"):
+        assert expected in packs_def
+    assert packs_def["global_pii"]["enabled"] is True
+    assert packs_def["latam_ar"]["enabled"] is False
+    assert packs_def["custom_ui"]["enabled"] is False
+    assert packs_def["custom_ui"]["origin"] == "user_config"
+
+    # Re-scan simulating "Modo 100% Manual" button (no packs, no terms)
+    r_man = client_def.post(
+        "/api/rescan",
+        headers=auth_def,
+        json={"enabled_packs": [], "terms": []},
+    )
+    assert r_man.status_code == 200
+    assert r_man.json()["boxes"] == []
+    assert r_man.json()["terms"] == []
+
+    # Re-scan with live typed custom terms + user pack
+    r_live = client_def.post(
+        "/api/rescan",
+        headers=auth_def,
+        json={"enabled_packs": ["custom_ui"], "terms": ["Resumen de Cuenta"]},
+    )
+    assert r_live.status_code == 200
+    live_data = r_live.json()
+    live_rules = {b["rule"] for b in live_data["boxes"]}
+    assert "custom_estado" in live_rules
+    assert any(r.startswith("term:") for r in live_rules)
+    assert live_data["terms"] == ["Resumen de Cuenta"]
+
+    # UI opened with include_defaults=False (--manual): zero packs checked, zero auto boxes
+    app_man = create_ui_app(fixtures["pii_standard"], include_defaults=False)
+    client_man = TestClient(app_man)
+    tok_man = _extract_session_token(client_man.get("/").text)
+    info_man = client_man.get("/api/info", headers={"X-NullPDF-Token": tok_man}).json()
+    assert info_man["boxes"] == []
+    assert all(not p["enabled"] for p in info_man["available_packs"])
+
+    # UI opened with --terms-file
+    words = tmp_path / "ui_words.txt"
+    words.write_text("# comment\nDOCUMENTO DE PRUEBA\n", encoding="utf-8")
+    app_tf = create_ui_app(
+        fixtures["pii_standard"], include_defaults=False, terms_files=[words]
+    )
+    client_tf = TestClient(app_tf)
+    tok_tf = _extract_session_token(client_tf.get("/").text)
+    info_tf = client_tf.get("/api/info", headers={"X-NullPDF-Token": tok_tf}).json()
+    assert info_tf["terms"] == ["DOCUMENTO DE PRUEBA"]
+    assert any(b["rule"].startswith("term:") for b in info_tf["boxes"])

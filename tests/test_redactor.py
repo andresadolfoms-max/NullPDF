@@ -84,7 +84,7 @@ def test_ink_saver_mode_differs_from_black_and_passes(fixtures: dict[str, Path],
 def test_rotated_90_visual_pixels_actually_masked(fixtures: dict[str, Path], tmp_path: Path) -> None:
     src = fixtures["rotated_90"]
     dst = tmp_path / "rot_masked.pdf"
-    plan = scan_pdf(src, terms=[ROTATED_SECRET])
+    plan = scan_pdf(src, rule_specs=["latam_ar"], terms=[ROTATED_SECRET])
     res = apply_redactions(src, dst, plan=plan, style="black", dpi=150)
     assert res.verification.passed is True
 

@@ -1,0 +1,45 @@
+name: template_custom
+version: "1.0"
+description: "Commented template ready to copy and customize for internal IDs or domain rules"
+# To use this template:
+#   1. Copy this file to your user rules folder:
+#        - Windows: %APPDATA%\NullPDF\rules\my_company.yaml
+#        - Linux:   ~/.config/nullpdf/rules/my_company.yaml
+#        - Or place it in ./rules/ next to nullpdf.exe / nullpdf
+#   2. Change `name:` below to a unique pack ID (e.g., `my_company`).
+#   3. Uncomment and adjust the example rules below.
+#   4. Verify discovery with: `nullpdf rules list`
+#   5. Run with: `nullpdf scan doc.pdf --rules my_company` (or toggle it in `nullpdf ui`).
+#
+# Available built-in validators:
+#   luhn, iban, mod11_ar, mod10_ar, es_dni, es_cif,
+#   us_ssn, us_itin, aba_routing, mod11_br, mx_clabe, mx_curp
+
+rules: []
+
+# Example rules (uncomment to activate):
+#
+#   - id: internal_project_code
+#     description: "Internal project codenames like PROJ-2026-042"
+#     pattern: '\bPROJ-\d{4}-\d{3}\b'
+#     label: "[PROJECT]"
+#     join_linebreaks: false
+#
+#   - id: case_number
+#     description: "Legal or administrative docket numbers (context required)"
+#     pattern: '\b\d{4,6}/\d{4}\b'
+#     near_keywords:
+#       - "Expediente"
+#       - "Expte."
+#       - "Case"
+#       - "Docket"
+#     window_chars: 30
+#     label: "[CASE_ID]"
+#     join_linebreaks: false
+#
+#   - id: medical_license
+#     description: "Professional license ID (e.g., M.N. 123456)"
+#     pattern: '\b(?:M\.?N\.?|M\.?P\.?)\s*\d{4,7}\b'
+#     flags: [IGNORECASE]
+#     label: "[LICENSE]"
+#     join_linebreaks: false

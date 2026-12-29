@@ -16,7 +16,7 @@ from pdfplumber.utils.exceptions import PdfminerException
 
 from nullpdf import EncryptedPDFError
 from nullpdf.models import BBox, PageInfo, Plan, RedactionBox
-from nullpdf.rules_engine import CompiledRule, build_rules
+from nullpdf.rules_engine import CompiledRule, build_rules, merge_terms
 
 _ENCRYPTED_MSG = (
     "El PDF está protegido con contraseña de apertura y no puede procesarse "
@@ -295,12 +295,12 @@ def _dedupe_boxes(boxes: list[RedactionBox]) -> list[RedactionBox]:
         seen.add(key)
         unique.append(box)
 
-    # Suppress redundant unvalidated `phone` boxes completely inside validated numeric IDs
-    priority_rules = {"credit_card", "iban", "cuit_cuil"}
+    # Suppress redundant unvalidated `phone`/`us_phone` boxes completely inside validated numeric IDs
+    priority_rules = {"credit_card", "iban", "cuit_cuil", "cbu_ar", "mx_clabe", "br_cpf", "br_cnpj"}
     priority_boxes = [b for b in unique if b.rule in priority_rules]
     out: list[RedactionBox] = []
     for box in unique:
-        if box.rule == "phone" and any(
+        if box.rule in {"phone", "us_phone"} and any(
             p.page == box.page and p.source == box.source and _bbox_contains(p.bbox, box.bbox)
             for p in priority_boxes
         ):
@@ -775,18 +775,20 @@ def scan_pdf(
     pdf_path: Path,
     rule_specs: list[str] | None = None,
     terms: list[str] | None = None,
+    terms_files: list[Path] | None = None,
     regexes: list[str] | None = None,
     include_defaults: bool = True,
     plugin_path: Path | None = None,
 ) -> Plan:
-    """Scan a PDF for PII using YAML rules, literal terms, regexes, and optional plugin."""
+    """Scan a PDF for PII using YAML rules, literal terms, word-list files, regexes, and optional plugin."""
     pdf_path = Path(pdf_path)
     if not pdf_path.exists():
         raise FileNotFoundError(f"Input PDF not found: {pdf_path}")
 
+    merged_terms = merge_terms(terms, terms_files)
     applied_names, rules = build_rules(
         rule_specs=rule_specs,
-        terms=terms,
+        terms=merged_terms,
         regexes=regexes,
         include_defaults=include_defaults,
     )

@@ -1,0 +1,46 @@
+name: es_eu
+version: "1.0"
+description: "Spain & EU: DNI/NIE (mod23), NIF/CIF, Social Security (NSS) and EU VAT"
+rules:
+  - id: es_dni_nie
+    description: "DNI o NIE espanol validado con letra modulo 23"
+    pattern: '(?<![A-Za-z0-9])(?:[XYZ][\s\-]?\d{7}|\d{8})[\s\-]?[TRWAGMYFPDXBNJZSQVHLCKE](?![A-Za-z0-9])'
+    flags: [IGNORECASE]
+    validator: es_dni
+    label: "[DNI/NIE]"
+    join_linebreaks: false
+
+  - id: es_cif
+    description: "CIF/NIF de persona juridica espanola validado con digito/letra de control"
+    pattern: '(?<![A-Za-z0-9])[ABCDEFGHJNPQRSUVW][\- ]?\d{7}[\- ]?[0-9A-J](?![A-Za-z0-9])'
+    validator: es_cif
+    label: "[CIF]"
+    join_linebreaks: false
+
+  - id: es_nss
+    description: "Numero de la Seguridad Social de Espana (12 digitos con contexto)"
+    pattern: '(?<!\d)\d{2}[\-/ ]?\d{8}[\-/ ]?\d{2}(?!\d)'
+    near_keywords:
+      - "NSS"
+      - "NUSS"
+      - "Seguridad Social"
+      - "Afiliacion"
+      - "Afiliación"
+      - "SS"
+    window_chars: 40
+    label: "[NSS]"
+    join_linebreaks: false
+
+  - id: eu_vat
+    description: "Numero de IVA / VAT intracomunitario europeo (requiere contexto)"
+    pattern: '\b(?:AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK)[\s\-]?[A-Z0-9]{8,12}\b'
+    near_keywords:
+      - "VAT"
+      - "IVA"
+      - "VIES"
+      - "Tax ID"
+      - "NIF-IVA"
+      - "USt-IdNr"
+    window_chars: 35
+    label: "[VAT]"
+    join_linebreaks: false

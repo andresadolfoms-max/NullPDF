@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 from nullpdf import EncryptedPDFError, __app_name__, __version__
 from nullpdf.detectors import scan_pdf
 from nullpdf.models import Plan, Receipt, RedactionBox, RedactionStyle, VerificationReport
+from nullpdf.rules_engine import merge_terms
 from nullpdf.sanitizer import (
     inject_attestation_xmp,
     page_has_ocg,
@@ -239,6 +240,7 @@ def apply_redactions(
     plan: Plan | None = None,
     rule_specs: list[str] | None = None,
     terms: list[str] | None = None,
+    terms_files: list[Path] | None = None,
     regexes: list[str] | None = None,
     include_defaults: bool = True,
     plugin_path: Path | None = None,
@@ -267,13 +269,14 @@ def apply_redactions(
 
     effective_rasterize_all = rasterize_all or paranoid
     input_sha = sha256_file(src_path)
+    merged_terms = merge_terms(terms, terms_files)
 
     active_plan = plan
     if active_plan is None:
         active_plan = scan_pdf(
             src_path,
             rule_specs=rule_specs,
-            terms=terms,
+            terms=merged_terms,
             regexes=regexes,
             include_defaults=include_defaults,
             plugin_path=plugin_path,
@@ -286,7 +289,7 @@ def apply_redactions(
 
     redacted_pages: list[int] = []
     preserved_pages: list[int] = []
-    forbidden_terms_for_annots = list(terms or []) + [b.text for b in enabled_boxes if b.text]
+    forbidden_terms_for_annots = list(merged_terms) + [b.text for b in enabled_boxes if b.text]
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     out_pdf = pikepdf.Pdf.new()
@@ -370,7 +373,7 @@ def apply_redactions(
     # Forensic 3-layer verification BEFORE deciding whether to stamp verified="true"
     verification = verify_pdf(
         dst_path,
-        terms=terms,
+        terms=merged_terms,
         regexes=regexes,
         plan=active_plan,
     )

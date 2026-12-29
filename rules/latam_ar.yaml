@@ -1,6 +1,6 @@
 name: latam_ar
-version: "1.0"
-description: "Reglas de identificadores personales y fiscales para Argentina"
+version: "1.1"
+description: "Argentina: DNI, CUIT/CUIL (mod11_ar), CBU/CVU (mod10_ar) and Alias"
 rules:
   - id: cuit_cuil
     description: "CUIT/CUIL argentino validado con digito verificador mod 11"
@@ -20,4 +20,25 @@ rules:
       - "Doc"
     window_chars: 30
     label: "[DNI]"
+    join_linebreaks: false
+
+  - id: cbu_ar
+    description: "CBU/CVU bancario argentino (22 digitos, mod 10 en ambos bloques)"
+    pattern: '(?<!\d)\d{8}[\- ]?\d{14}(?!\d)'
+    validator: mod10_ar
+    label: "[CBU]"
+    join_linebreaks: false
+
+  - id: alias_cbu_ar
+    description: "Alias CBU/CVU bancario argentino (requiere contexto)"
+    pattern: '(?<![A-Za-z0-9.\-])[A-Za-z0-9\-]{2,20}\.[A-Za-z0-9\-]{2,20}(?:\.[A-Za-z0-9\-]{2,20})?(?![A-Za-z0-9.\-])'
+    near_keywords:
+      - "Alias"
+      - "CBU"
+      - "CVU"
+      - "Alias bancario"
+      - "Alias CBU"
+      - "Alias CVU"
+    window_chars: 35
+    label: "[ALIAS]"
     join_linebreaks: false

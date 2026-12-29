@@ -1,0 +1,38 @@
+name: us_pii
+version: "1.0"
+description: "United States: SSN, ITIN, ABA routing number and US phone"
+rules:
+  - id: us_ssn
+    description: "US Social Security Number (validated area/group/serial ranges)"
+    pattern: '(?<!\d)\d{3}[\- ]\d{2}[\- ]\d{4}(?!\d)'
+    validator: us_ssn
+    label: "[SSN]"
+    join_linebreaks: false
+
+  - id: us_itin
+    description: "US Individual Taxpayer Identification Number (ITIN)"
+    pattern: '(?<!\d)9\d{2}[\- ]\d{2}[\- ]\d{4}(?!\d)'
+    validator: us_itin
+    label: "[ITIN]"
+    join_linebreaks: false
+
+  - id: us_aba_routing
+    description: "US ABA bank routing transit number (9 digits, checksum + context)"
+    pattern: '(?<!\d)\d{9}(?!\d)'
+    validator: aba_routing
+    near_keywords:
+      - "ABA"
+      - "Routing"
+      - "RTN"
+      - "ACH"
+      - "Wire"
+      - "Bank Routing"
+    window_chars: 35
+    label: "[ABA]"
+    join_linebreaks: false
+
+  - id: us_phone
+    description: "US/NANP phone numbers"
+    pattern: '(?<!\d)(?:\+?1[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]\d{3}[\s.\-]\d{4}(?!\d)'
+    label: "[PHONE]"
+    join_linebreaks: false

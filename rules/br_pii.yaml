@@ -1,0 +1,17 @@
+name: br_pii
+version: "1.0"
+description: "Brazil: CPF and CNPJ (mod11_br check digits)"
+rules:
+  - id: br_cpf
+    description: "Cadastro de Pessoas Fisicas (CPF) validado con mod 11"
+    pattern: '(?<!\d)\d{3}\.?\d{3}\.?\d{3}[\- ]?\d{2}(?!\d)'
+    validator: mod11_br
+    label: "[CPF]"
+    join_linebreaks: false
+
+  - id: br_cnpj
+    description: "Cadastro Nacional da Pessoa Juridica (CNPJ) validado con mod 11"
+    pattern: '(?<!\d)\d{2}\.?\d{3}\.?\d{3}/?\d{4}[\- ]?\d{2}(?!\d)'
+    validator: mod11_br
+    label: "[CNPJ]"
+    join_linebreaks: false

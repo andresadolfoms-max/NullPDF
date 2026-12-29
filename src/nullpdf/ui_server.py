@@ -22,12 +22,7 @@ from nullpdf import __version__, get_resource_path
 from nullpdf.detectors import scan_pdf
 from nullpdf.models import Plan, RedactionBox, RedactionStyle
 from nullpdf.redactor import apply_redactions, render_page_image
-from nullpdf.rules_engine import (
-    BASE_RULE_PACK,
-    list_bundled_rule_files,
-    load_rule_file,
-    resolve_rule_spec,
-)
+from nullpdf.rules_engine import discover_all_rule_packs, merge_terms
 
 _CSP_HEADER = (
     "default-src 'self'; "
@@ -63,49 +58,35 @@ class UIApplyRequest(BaseModel):
 
 
 class UIRescanRequest(BaseModel):
-    """Payload to re-run detection with toggled rule packs while preserving manual boxes."""
+    """Payload to re-run detection with toggled rule packs and live terms while preserving manual boxes."""
 
     enabled_packs: list[str] = Field(default_factory=list)
+    terms: list[str] | None = None
 
 
 def _discover_available_packs(
     rule_specs: list[str] | None,
     active_pack_names: list[str],
 ) -> tuple[list[dict[str, Any]], dict[str, Path]]:
-    """Build ordered list of bundled + user-supplied YAML packs and a name->path map."""
-    seen_paths: set[Path] = set()
+    """Build ordered list of all discovered bundled + user YAML packs and a name->path map."""
+    active_set = set(active_pack_names)
     packs: list[dict[str, Any]] = []
     path_map: dict[str, Path] = {}
-    active_set = set(active_pack_names)
 
-    def _register(path: Path) -> None:
-        resolved = path.resolve()
-        if resolved in seen_paths:
-            return
-        seen_paths.add(resolved)
-        try:
-            name, rules = load_rule_file(resolved)
-            rule_count = len(rules)
-        except Exception:
-            name = resolved.stem
-            rule_count = 0
-        key = name
-        path_map[key] = resolved
+    for info in discover_all_rule_packs(extra_specs=rule_specs, include_templates=False):
+        path_map[info.name] = info.path
         packs.append(
             {
-                "id": key,
-                "name": name,
-                "filename": resolved.name,
-                "rule_count": rule_count,
-                "enabled": name in active_set,
-                "is_base": name == BASE_RULE_PACK,
+                "id": info.name,
+                "name": info.name,
+                "filename": info.path.name,
+                "description": info.description,
+                "origin": info.origin,
+                "rule_count": info.rule_count,
+                "enabled": info.name in active_set,
+                "is_base": info.is_base,
             }
         )
-
-    for p in list_bundled_rule_files():
-        _register(p)
-    for spec in rule_specs or []:
-        _register(resolve_rule_spec(spec))
 
     return packs, path_map
 
@@ -116,6 +97,7 @@ def create_ui_app(
     output_pdf: Path | None = None,
     rule_specs: list[str] | None = None,
     terms: list[str] | None = None,
+    terms_files: list[Path] | None = None,
     regexes: list[str] | None = None,
     include_defaults: bool = True,
     plugin_path: Path | None = None,
@@ -132,10 +114,11 @@ def create_ui_app(
     if output_pdf is not None and Path(output_pdf).resolve() == input_pdf:
         raise ValueError("Refusing to overwrite input PDF in-place.")
 
+    initial_terms = merge_terms(terms, terms_files)
     initial_plan: Plan = scan_pdf(
         input_pdf,
         rule_specs=rule_specs,
-        terms=terms,
+        terms=initial_terms,
         regexes=regexes,
         include_defaults=include_defaults,
         plugin_path=plugin_path,
@@ -150,6 +133,7 @@ def create_ui_app(
         "rules_applied": list(initial_plan.rules_applied),
         "metadata_findings": list(initial_plan.metadata_findings),
         "annotation_warnings": list(initial_plan.annotation_warnings),
+        "terms": list(initial_terms),
     }
     available_packs, pack_path_map = _discover_available_packs(
         rule_specs, initial_plan.rules_applied
@@ -237,6 +221,7 @@ def create_ui_app(
             rules_applied = list(current_plan_state["rules_applied"])
             meta_findings = list(current_plan_state["metadata_findings"])
             annot_warnings = list(current_plan_state["annotation_warnings"])
+            active_terms = list(current_plan_state["terms"])
         return {
             "version": __version__,
             "filename": input_pdf.name,
@@ -246,7 +231,7 @@ def create_ui_app(
             "pages": [p.model_dump() for p in initial_plan.pages],
             "rules_applied": rules_applied,
             "available_packs": available_packs,
-            "terms": list(terms or []),
+            "terms": active_terms,
             "metadata_findings": meta_findings,
             "annotation_warnings": annot_warnings,
             "defaults": {
@@ -271,10 +256,17 @@ def create_ui_app(
                 raise HTTPException(status_code=400, detail=f"Pack de reglas desconocido: {pack_id}")
             selected_specs.append(str(p))
 
+        with cache_lock:
+            active_terms = (
+                merge_terms(payload.terms)
+                if payload.terms is not None
+                else list(current_plan_state["terms"])
+            )
+
         rescanned = scan_pdf(
             input_pdf,
             rule_specs=selected_specs,
-            terms=terms,
+            terms=active_terms,
             regexes=regexes,
             include_defaults=False,
             plugin_path=plugin_path,
@@ -283,6 +275,7 @@ def create_ui_app(
             current_plan_state["rules_applied"] = list(rescanned.rules_applied)
             current_plan_state["metadata_findings"] = list(rescanned.metadata_findings)
             current_plan_state["annotation_warnings"] = list(rescanned.annotation_warnings)
+            current_plan_state["terms"] = list(active_terms)
             selected_set = set(payload.enabled_packs)
             for item in available_packs:
                 item["enabled"] = item["id"] in selected_set
@@ -290,6 +283,7 @@ def create_ui_app(
         return JSONResponse(
             {
                 "rules_applied": rescanned.rules_applied,
+                "terms": active_terms,
                 "metadata_findings": rescanned.metadata_findings,
                 "annotation_warnings": rescanned.annotation_warnings,
                 "boxes": [b.model_dump() for b in rescanned.boxes],
@@ -324,6 +318,7 @@ def create_ui_app(
 
         with cache_lock:
             active_rules_applied = list(current_plan_state["rules_applied"])
+            active_terms = list(current_plan_state["terms"])
         updated_plan = initial_plan.model_copy(
             update={"boxes": payload.boxes, "rules_applied": active_rules_applied}
         )
@@ -334,7 +329,7 @@ def create_ui_app(
                 input_pdf,
                 target_path,
                 plan=updated_plan,
-                terms=terms,
+                terms=active_terms,
                 regexes=regexes,
                 style=payload.style,
                 dpi=payload.dpi,
@@ -354,7 +349,7 @@ def create_ui_app(
                     input_pdf,
                     target_path,
                     plan=updated_plan,
-                    terms=terms,
+                    terms=active_terms,
                     regexes=regexes,
                     style=payload.style,
                     dpi=payload.dpi,
@@ -414,6 +409,7 @@ def run_ui_server(
     output_pdf: Path | None = None,
     rule_specs: list[str] | None = None,
     terms: list[str] | None = None,
+    terms_files: list[Path] | None = None,
     regexes: list[str] | None = None,
     include_defaults: bool = True,
     plugin_path: Path | None = None,
@@ -437,6 +433,7 @@ def run_ui_server(
             output_pdf=output_pdf,
             rule_specs=rule_specs,
             terms=terms,
+            terms_files=terms_files,
             regexes=regexes,
             include_defaults=include_defaults,
             plugin_path=plugin_path,
