@@ -1,0 +1,39 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Build / packaging
+build/
+dist/
+*.spec.bak
+
+# Secrets & keys
+*.pem
+*.key
+*.pub
+*.p12
+*.pfx
+
+# Temporary / generated PDFs and plans
+*.pdf
+*.plan.json
+plan.json
+recibo.json
+receipt.json
+tmp/
+out/
+
+# Local specification file (excluded per user request)
+especificaci_n_maestra_de_scrubproof_para_antigravity.txt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
