@@ -27,9 +27,15 @@ Repositorio: <https://github.com/andresadolfoms-max/NullPDF>
 
 ## Instalación y uso rápido
 
-### Ejecutables standalone
+### Inicio rápido — Ejecución directa (doble clic / sin argumentos)
 
-Compila o descarga el binario correspondiente (`nullpdf-windows-x64.exe` en Windows, `nullpdf-linux-x64` en Linux) generado por GitHub Actions (`.github/workflows/build.yml`). No requiere instalar Python.
+Descarga el ejecutable standalone correspondiente desde **GitHub Releases** (`nullpdf-windows-x64.exe` en Windows, `nullpdf-linux-x64` en Linux, junto con `SHA256SUMS.txt` para verificar su integridad). No requiere instalar Python.
+
+- **Windows:** Haz doble clic en `nullpdf-windows-x64.exe` (o ejecuta `.\nullpdf-windows-x64.exe`).
+- **Linux:** Dale permisos de ejecución (`chmod +x nullpdf-linux-x64`) y ejecuta `./nullpdf-linux-x64` sin argumentos.
+- **Desde fuente:** Ejecuta `uv run nullpdf` (o `uv run nullpdf ui`).
+
+NullPDF levanta automáticamente un servidor estrictamente local en `127.0.0.1`, abre el navegador en el **selector PDF drag-and-drop offline**, te permite revisar o dibujar cajas de censura y descargar el PDF censurado verificado. Al cerrar la ventana de consola o presionar `Ctrl+C`, el servidor se detiene y elimina todos los archivos temporales de la sesión.
 
 ### Desde fuente con `uv`
 
@@ -40,10 +46,10 @@ uv sync --dev
 uv run nullpdf --version
 ```
 
-### Comandos principales
+### Automatización y comandos CLI
 
 ```bash
-# 1. Selector visual local (127.0.0.1 en puerto efímero, 100 % offline)
+# 1. Abrir el selector visual local directamente sobre un archivo
 nullpdf ui documento.pdf -o censurado.pdf
 
 # 2. Escanear con global_pii (base) + reglas Argentina + lista de palabras

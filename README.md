@@ -27,9 +27,15 @@ Repository: <https://github.com/andresadolfoms-max/NullPDF>
 
 ## Installation and Quickstart
 
-### Standalone executables
+### Quickstart — Direct Launch (Double-Click / No Arguments)
 
-Build or download the platform binary (`nullpdf-windows-x64.exe` on Windows, `nullpdf-linux-x64` on Linux) produced by GitHub Actions (`.github/workflows/build.yml`). No Python installation is required to run standalone binaries.
+Download the standalone binary for your platform from **GitHub Releases** (`nullpdf-windows-x64.exe` on Windows, `nullpdf-linux-x64` on Linux, plus `SHA256SUMS.txt` to verify integrity). No Python installation is required.
+
+- **Windows:** Double-click `nullpdf-windows-x64.exe` (or run `.\nullpdf-windows-x64.exe`).
+- **Linux:** Make it executable (`chmod +x nullpdf-linux-x64`) and run `./nullpdf-linux-x64` with no arguments.
+- **From source:** Run `uv run nullpdf` (or `uv run nullpdf ui`).
+
+NullPDF automatically starts a strictly local server on `127.0.0.1`, opens your browser to the **offline drag-and-drop PDF selector**, lets you review/draw redaction boxes, and delivers the verified redacted PDF for download. Closing the console window or pressing `Ctrl+C` stops the server and deletes all session temporary files.
 
 ### From source with `uv`
 
@@ -40,10 +46,10 @@ uv sync --dev
 uv run nullpdf --version
 ```
 
-### Common commands
+### Automation and CLI commands
 
 ```bash
-# 1. Interactive local visual selector (127.0.0.1 ephemeral port, offline)
+# 1. Open interactive local UI directly on a specific file
 nullpdf ui document.pdf -o redacted.pdf
 
 # 2. Scan with global_pii (default) + Argentina rules + plain-text word list
