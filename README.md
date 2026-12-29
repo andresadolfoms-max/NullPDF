@@ -1,5 +1,163 @@
 # NullPDF
 
-Censurador destructivo y verificable de PDFs, 100% local/offline y Open Source (GNU AGPLv3).
+**Censurador destructivo y verificable de PDFs — 100% local/offline, sin telemetría y Open Source.**
 
-*(Documentación completa en Fase 4.)*
+NullPDF elimina información sensible de documentos PDF de forma **irreversible** (destrucción selectiva híbrida por rasterización) y verifica forensemente el resultado en **3 capas** para garantizar cero fugas ocultas en texto lógico, estructura interna o streams crudos.
+
+---
+
+## Características principales
+
+- **100% offline y privado:** sin OCR, sin IA/LLM en la nube, sin telemetría ni sincronización externa.
+- **Destrucción selectiva híbrida:**
+  - Las páginas **con** cajas de censura se rasterizan (250–300 DPI por defecto), se enmascaran de forma opaca (negro sólido o modo ahorrador de tinta) y se reconstruyen **sin capa de texto**.
+  - Las páginas **sin** censuras se copian en modo vectorial intacto (preservando texto seleccionable y tamaño liviano).
+- **Soporte robusto de geometría hostil:** páginas rotadas (`/Rotate 90/180/270`), `/CropBox` desplazados, emails partidos entre líneas y fragmentos `BT..ET` separados.
+- **Purga estructural:** reconstruye siempre un PDF limpio (`pikepdf.Pdf.new()`), eliminando historial incremental, objetos huérfanos, `docinfo`, XMP, `/Annots` en páginas censuradas (incluyendo enlaces `mailto:` ocultos), `/AcroForm`, `/Outlines`, `/EmbeddedFiles`, `/StructTreeRoot` y acciones activas.
+- **Privacidad por defecto:** el PDF censurado sale **100% anónimo**, sin ninguna huella ni metadato de NullPDF salvo que se pase explícitamente `--attest`.
+- **Recibo forense y firma Ed25519:** genera opcionalmente `recibo.json` con SHA-256 de entrada/salida y firma criptográfica Ed25519 verificable.
+- **Selector visual híbrido local (`nullpdf ui`):** microservidor estrictamente en `127.0.0.1` (puerto efímero, cero llamadas externas) para revisar/descartar falsos positivos y dibujar cajas manuales sobre firmas, fotos, saldos, QR o escaneos.
+- **Motor de reglas YAML extensible:** paquetes incluidos `global_pii.yaml` (emails, tarjetas con Luhn, teléfonos, IBAN con mod-97) y `latam_ar.yaml` (CUIT/CUIL mod-11, DNI con contexto).
+- **Plugins seguros:** nunca carga código Python externo automáticamente; solo bajo el flag explícito `--plugin ruta.py`.
+
+---
+
+## Requisitos y stack (dependencias 100% permisivas)
+
+NullPDF **no** utiliza dependencias AGPL como `PyMuPDF`/`fitz`. Stack principal:
+
+- `pdfplumber` (MIT) — extracción y coordenadas exactas por carácter
+- `pypdfium2` (Apache-2.0 / BSD-3) + `Pillow` (HPND) — rasterización selectiva y enmascarado
+- `pikepdf` (MPL-2.0) — ensamblado limpio, purga estructural e inspección de streams
+- `typer` + `rich` (MIT) — CLI
+- `pyyaml` (MIT) — motor de reglas extensibles
+- `cryptography` (Apache-2.0 / BSD) — firmas Ed25519 opcionales
+- `fastapi` + `uvicorn` (MIT / BSD) — UI local en `127.0.0.1`
+- `pytest` + `reportlab` — testing adversario con PDFs sintéticos (sin datos reales)
+- `pyinstaller` — empaquetado standalone (Windows `.exe` y Linux)
+
+---
+
+## Instalación (desarrollo)
+
+```bash
+uv sync --dev
+uv run nullpdf --version
+```
+
+---
+
+## Uso CLI
+
+### 1. Escanear y generar plan editable (`scan`)
+
+```bash
+uv run nullpdf scan documento.pdf -o plan.json
+```
+
+Opciones útiles:
+- `--rules global_pii --rules ruta/mi_pais.yaml` — seleccionar paquetes YAML
+- `--terms "Nombre Secreto"` — añadir términos literales
+- `--regex "EXP-\d{6}"` — añadir regex personalizada
+- `--no-default-rules` — omitir las reglas YAML incluidas
+- `--plugin mi_detector.py` — cargar un detector Python explícito (`detect(page_text, page_num, chars)`)
+
+### 2. Aplicar censura destructiva (`apply`)
+
+```bash
+# Anónimo por defecto (sin ninguna marca de NullPDF)
+uv run nullpdf apply documento.pdf -o documento_censurado.pdf --plan plan.json
+
+# Modo ahorrador de tinta + recibo firmado con Ed25519
+uv run nullpdf apply documento.pdf -o documento_censurado.pdf \
+  --plan plan.json \
+  --style ink-saver \
+  --receipt recibo.json \
+  --sign-key clave_privada.pem
+
+# Opcional: incluir sello XMP estándar de auditoría NullPDF
+uv run nullpdf apply documento.pdf -o documento_censurado.pdf --attest
+```
+
+> NullPDF **nunca** modifica el PDF original in-place.
+
+### 3. Verificar forensemente en 3 capas (`verify`)
+
+```bash
+uv run nullpdf verify documento_censurado.pdf \
+  --plan plan.json \
+  --receipt recibo.json \
+  --pubkey clave_publica.pub
+```
+
+Capas inspeccionadas:
+1. **`layer1_text`**: texto lógico (`pdfplumber` + reconstrucción consciente de rotación 0/90/180/270°).
+2. **`layer2_structure`**: `docinfo`, XMP, `/Annots` (`/URI`, `/Contents`, etc.), `/Outlines`, `/AcroForm`, `/Names`, `/StructTreeRoot`.
+3. **`layer3_raw_streams`**: descompresión de todos los streams e inspección de bytes crudos en **UTF-8**, **UTF-16BE** y **Latin-1** (más lectura cruda del archivo en disco).
+
+Códigos de salida:
+- `0`: cero fugas detectadas (y hash/firma válidos si se especificó `--receipt` / `--pubkey`).
+- `1`: fuga detectada o hash/firma inválidos.
+
+### 4. Selector visual local (`ui`)
+
+```bash
+uv run nullpdf ui documento.pdf -o documento_censurado.pdf
+```
+
+Levanta la interfaz local en `http://127.0.0.1:<puerto-efímero>/` con CSP estricta y token de sesión CSRF:
+- Clic en cualquier caja auto-detectada para omitir falsos positivos.
+- Arrastrar con el mouse para dibujar cajas manuales (firmas, fotos, saldos, QR, escaneos).
+- Elegir estilo (**Negro clásico** o **Ahorrador de tinta**).
+- Casilla **desmarcada por defecto**: *Incluir sello de auditoría NullPDF en metadatos*.
+- Botón **Censurar y Verificar** con auditoría inmediata y descarga del PDF limpio.
+
+---
+
+## Reglas YAML personalizadas
+
+Ejemplo (`rules/mi_pais.yaml`):
+
+```yaml
+name: mi_pais
+version: "1.0"
+description: "Reglas personalizadas"
+rules:
+  - id: id_fiscal
+    pattern: '(?<!\d)\d{2}-\d{8}-\d(?!\d)'
+    validator: mod11_ar        # validadores incluidos: luhn, mod11_ar, iban
+    near_keywords: ["CUIT", "Fiscal"]
+    window_chars: 30
+    label: "[ID]"
+    join_linebreaks: false
+```
+
+---
+
+## Tests adversarios
+
+Todos los PDFs de prueba se generan programáticamente con `reportlab` y `pikepdf` (cero datos reales):
+
+```bash
+uv run pytest -v
+```
+
+La suite incluye 6 PDFs hostiles (PII estándar, email partido entre líneas/fragmentos, página rotada 90°/180°/270°, `mailto:` oculto en `/Annots`, fugas en XMP/`docinfo` y documento de 5 páginas selectivo), además de tests de `/CropBox` desplazado, bytes UTF-16BE en streams, firmas Ed25519 alteradas, CLI y servidor UI local.
+
+---
+
+## Compilación standalone (Windows y Linux)
+
+```bash
+uv run pyinstaller --clean nullpdf.spec
+```
+
+En GitHub Actions (`.github/workflows/build.yml`) se compilan y suben como *artifacts* privados:
+- `nullpdf-windows-x64.exe`
+- `nullpdf-linux-x64`
+
+---
+
+## Licencia
+
+Distribuido bajo la licencia **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. Consulta [LICENSE](LICENSE).

@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NullPDF — Selector Visual Local</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171a23;
+      --panel-alt: #1f2430;
+      --border: #2c3344;
+      --text: #e6ebf5;
+      --muted: #93a0b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --auto-box: #f59e0b;
+      --auto-fill: rgba(245, 158, 11, 0.22);
+      --manual-box: #38bdf8;
+      --manual-fill: rgba(56, 189, 248, 0.22);
+      --disabled-box: #64748b;
+      --ok: #22c55e;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+    }
+    .app {
+      display: grid;
+      grid-template-rows: 54px 1fr;
+      grid-template-columns: 1fr 330px;
+      height: 100vh;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+    .badge-local {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.16);
+      color: #86efac;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+    }
+    .header-meta {
+      color: var(--muted);
+      font-size: 12px;
+      display: flex;
+      gap: 14px;
+      align-items: center;
+    }
+    .viewport {
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 18px;
+      gap: 12px;
+      background: #0b0d12;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 6px 10px;
+    }
+    .btn {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 11px;
+      cursor: pointer;
+      font-size: 13px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .btn:hover:not(:disabled) {
+      background: #283042;
+      border-color: #414c66;
+    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn.active {
+      background: rgba(59, 130, 246, 0.2);
+      border-color: var(--accent);
+      color: #bfdbfe;
+    }
+    .btn-primary {
+      width: 100%;
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+      padding: 11px 14px;
+      font-size: 14px;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .stage-wrap {
+      position: relative;
+      display: inline-block;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+      border: 1px solid var(--border);
+      background: #fff;
+      user-select: none;
+    }
+    .stage-wrap img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+      pointer-events: none;
+    }
+    .overlay {
+      position: absolute;
+      inset: 0;
+      cursor: crosshair;
+    }
+    .overlay.mode-toggle { cursor: pointer; }
+    .box-el {
+      position: absolute;
+      border: 2px solid var(--auto-box);
+      background: var(--auto-fill);
+      border-radius: 2px;
+      transition: opacity 0.12s;
+    }
+    .box-el.manual {
+      border-color: var(--manual-box);
+      background: var(--manual-fill);
+    }
+    .box-el.disabled {
+      border-style: dashed;
+      border-color: var(--disabled-box);
+      background: rgba(100, 116, 139, 0.12);
+      opacity: 0.55;
+    }
+    .box-el.drawing {
+      border: 2px dashed #0ea5e9;
+      background: rgba(14, 165, 233, 0.22);
+      pointer-events: none;
+    }
+    .box-tag {
+      position: absolute;
+      top: -17px;
+      left: -1px;
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1;
+      padding: 2px 5px;
+      border-radius: 3px 3px 0 0;
+      background: var(--auto-box);
+      color: #111827;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+    .box-el.manual .box-tag { background: var(--manual-box); }
+    .box-el.disabled .box-tag { background: var(--disabled-box); color: #f1f5f9; }
+    aside {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .side-section {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .side-section h3 {
+      margin: 0 0 10px 0;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--muted);
+    }
+    .radio-group {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .radio-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      background: var(--panel-alt);
+    }
+    .radio-card input { margin-right: 5px; accent-color: var(--accent); }
+    .radio-card small { color: var(--muted); font-size: 11px; }
+    .check-row {
+      display: flex;
+      gap: 8px;
+      align-items: flex-start;
+      margin-top: 12px;
+      font-size: 12.5px;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .check-row input { margin-top: 2px; accent-color: var(--accent); }
+    .box-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .list-item {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 9px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .list-item.off { opacity: 0.52; }
+    .list-info { min-width: 0; overflow: hidden; }
+    .list-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .list-sub { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .list-actions { display: flex; gap: 4px; flex-shrink: 0; }
+    .btn-xs { padding: 3px 7px; font-size: 11px; border-radius: 5px; }
+    .status-box {
+      padding: 10px 12px;
+      border-radius: 8px;
+      margin-top: 10px;
+      font-size: 12px;
+      line-height: 1.45;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      display: none;
+    }
+    .status-box.ok { border-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.12); color: #bbf7d0; display: block; }
+    .status-box.err { border-color: rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.12); color: #fecaca; display: block; }
+    .status-box code {
+      display: block;
+      margin-top: 4px;
+      font-size: 10.5px;
+      word-break: break-all;
+      color: var(--muted);
+    }
+    .dl-link {
+      display: inline-block;
+      margin-top: 8px;
+      color: #93c5fd;
+      text-decoration: underline;
+      font-weight: 600;
+    }
+    .hint { color: var(--muted); font-size: 11.5px; }
+    .empty-msg { color: var(--muted); font-size: 12px; text-align: center; padding: 18px 8px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <span>NullPDF</span>
+        <span class="badge-local">127.0.0.1 · OFFLINE</span>
+      </div>
+      <div class="header-meta">
+        <span id="fileName">Cargando...</span>
+        <span id="metaWarn"></span>
+      </div>
+    </header>
+
+    <main class="viewport">
+      <div class="toolbar">
+        <button class="btn" id="prevPage" title="Página anterior">◀</button>
+        <span id="pageIndicator">1 / 1</span>
+        <button class="btn" id="nextPage" title="Página siguiente">▶</button>
+        <span style="width:1px;height:18px;background:var(--border);margin:0 4px;"></span>
+        <button class="btn active" id="modeDraw" title="Arrastrar para dibujar cajas manuales">Dibujar caja</button>
+        <button class="btn" id="modeToggle" title="Clic sobre caja para activar/desactivar">Activar / Quitar</button>
+        <button class="btn" id="undoBtn" title="Deshacer última caja manual">Deshacer</button>
+        <span style="width:1px;height:18px;background:var(--border);margin:0 4px;"></span>
+        <button class="btn" id="zoomOut">−</button>
+        <span id="zoomLabel">100%</span>
+        <button class="btn" id="zoomIn">+</button>
+      </div>
+
+      <div class="stage-wrap" id="stageWrap">
+        <img id="pageImg" alt="Página PDF" />
+        <div class="overlay" id="overlay"></div>
+      </div>
+
+      <div class="hint">
+        Clic en una caja auto-detectada para omitir falsos positivos · Arrastra con el mouse para censurar firmas, fotos, QR o saldos.
+      </div>
+    </main>
+
+    <aside>
+      <div class="side-section">
+        <h3>Estilo de censura</h3>
+        <div class="radio-group">
+          <label class="radio-card">
+            <span><input type="radio" name="style" value="black" checked />Negro clásico</span>
+            <small>Bloque sólido opaco</small>
+          </label>
+          <label class="radio-card">
+            <span><input type="radio" name="style" value="ink-saver" />Ahorrador tinta</span>
+            <small>Fondo claro + etiqueta</small>
+          </label>
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="attestCheck" />
+          <span>Incluir sello de auditoría NullPDF en metadatos (XMP opcional)</span>
+        </label>
+      </div>
+
+      <div class="side-section">
+        <h3>Cajas en esta página (<span id="activeCount">0</span> activas)</h3>
+        <div class="hint" id="globalSummary">0 cajas totales</div>
+      </div>
+
+      <div class="box-list" id="boxList"></div>
+
+      <div class="side-section">
+        <button class="btn btn-primary" id="applyBtn">Censurar y Verificar</button>
+        <div class="status-box" id="statusBox"></div>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    (() => {
+      const SESSION_TOKEN = "__NULLPDF_SESSION_TOKEN__";
+      const state = {
+        info: null,
+        boxes: [],
+        currentPage: 1,
+        zoom: 1.0,
+        mode: "draw", // "draw" | "toggle"
+        manualStack: [],
+        dragging: null,
+      };
+
+      const el = {
+        fileName: document.getElementById("fileName"),
+        metaWarn: document.getElementById("metaWarn"),
+        prevPage: document.getElementById("prevPage"),
+        nextPage: document.getElementById("nextPage"),
+        pageIndicator: document.getElementById("pageIndicator"),
+        modeDraw: document.getElementById("modeDraw"),
+        modeToggle: document.getElementById("modeToggle"),
+        undoBtn: document.getElementById("undoBtn"),
+        zoomOut: document.getElementById("zoomOut"),
+        zoomIn: document.getElementById("zoomIn"),
+        zoomLabel: document.getElementById("zoomLabel"),
+        stageWrap: document.getElementById("stageWrap"),
+        pageImg: document.getElementById("pageImg"),
+        overlay: document.getElementById("overlay"),
+        boxList: document.getElementById("boxList"),
+        activeCount: document.getElementById("activeCount"),
+        globalSummary: document.getElementById("globalSummary"),
+        attestCheck: document.getElementById("attestCheck"),
+        applyBtn: document.getElementById("applyBtn"),
+        statusBox: document.getElementById("statusBox"),
+      };
+
+      function getCurrentPageInfo() {
+        return state.info.pages[state.currentPage - 1];
+      }
+
+      function applyZoom() {
+        const p = getCurrentPageInfo();
+        const baseW = Math.min(820, Math.max(520, window.innerWidth - 400));
+        const scale = (baseW / p.width) * state.zoom;
+        const w = Math.round(p.width * scale);
+        const h = Math.round(p.height * scale);
+        el.stageWrap.style.width = w + "px";
+        el.stageWrap.style.height = h + "px";
+        el.pageImg.style.width = w + "px";
+        el.pageImg.style.height = h + "px";
+        el.zoomLabel.textContent = Math.round(state.zoom * 100) + "%";
+        renderBoxes();
+      }
+
+      function setMode(mode) {
+        state.mode = mode;
+        el.modeDraw.classList.toggle("active", mode === "draw");
+        el.modeToggle.classList.toggle("active", mode === "toggle");
+        el.overlay.classList.toggle("mode-toggle", mode === "toggle");
+      }
+
+      function renderBoxes() {
+        const p = getCurrentPageInfo();
+        el.overlay.innerHTML = "";
+        const pageBoxes = state.boxes
+          .map((box, idx) => ({ box, idx }))
+          .filter((item) => item.box.page === state.currentPage);
+
+        for (const { box, idx } of pageBoxes) {
+          const [x0, y0, x1, y1] = box.bbox;
+          const div = document.createElement("div");
+          div.className = "box-el";
+          if (box.source === "manual") div.classList.add("manual");
+          if (box.enabled === false) div.classList.add("disabled");
+          div.style.left = (x0 / p.width * 100) + "%";
+          div.style.top = (y0 / p.height * 100) + "%";
+          div.style.width = ((x1 - x0) / p.width * 100) + "%";
+          div.style.height = ((y1 - y0) / p.height * 100) + "%";
+          div.title = `${box.rule} (${box.source}) — clic para ${box.enabled === false ? "reactivar" : "omitir"}`;
+
+          const tag = document.createElement("span");
+          tag.className = "box-tag";
+          tag.textContent = box.source === "manual" ? "MANUAL" : (box.label || box.rule);
+          div.appendChild(tag);
+
+          div.addEventListener("mousedown", (ev) => {
+            if (state.mode === "toggle" || ev.button === 0) {
+              // Allow clicking directly on any existing box to toggle it
+              ev.stopPropagation();
+              box.enabled = box.enabled === false ? true : false;
+              renderBoxes();
+              renderSidebar();
+            }
+          });
+          el.overlay.appendChild(div);
+        }
+      }
+
+      function renderSidebar() {
+        const pageBoxes = state.boxes
+          .map((box, idx) => ({ box, idx }))
+          .filter((item) => item.box.page === state.currentPage);
+        const activeOnPage = pageBoxes.filter((it) => it.box.enabled !== false).length;
+        const totalActive = state.boxes.filter((b) => b.enabled !== false).length;
+        el.activeCount.textContent = String(activeOnPage);
+        el.globalSummary.textContent = `${totalActive} activas de ${state.boxes.length} totales en ${state.info.page_count} pág.`;
+
+        el.boxList.innerHTML = "";
+        if (pageBoxes.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-msg";
+          empty.textContent = "Sin cajas en esta página. Se copiará intacta en modo vectorial.";
+          el.boxList.appendChild(empty);
+          return;
+        }
+
+        for (const { box, idx } of pageBoxes) {
+          const row = document.createElement("div");
+          row.className = "list-item" + (box.enabled === false ? " off" : "");
+
+          const info = document.createElement("div");
+          info.className = "list-info";
+          const title = document.createElement("div");
+          title.className = "list-title";
+          title.textContent = box.source === "manual" ? `[MANUAL] ${box.label || "[CENSURADO]"}` : `${box.rule}`;
+          const sub = document.createElement("div");
+          sub.className = "list-sub";
+          sub.textContent = box.text || `(${box.bbox.map((v) => v.toFixed(0)).join(", ")})`;
+          info.appendChild(title);
+          info.appendChild(sub);
+
+          const actions = document.createElement("div");
+          actions.className = "list-actions";
+          const togBtn = document.createElement("button");
+          togBtn.className = "btn btn-xs";
+          togBtn.textContent = box.enabled === false ? "Activar" : "Omitir";
+          togBtn.addEventListener("click", () => {
+            box.enabled = box.enabled === false ? true : false;
+            renderBoxes();
+            renderSidebar();
+          });
+          actions.appendChild(togBtn);
+
+          if (box.source === "manual") {
+            const delBtn = document.createElement("button");
+            delBtn.className = "btn btn-xs";
+            delBtn.textContent = "×";
+            delBtn.title = "Eliminar caja manual";
+            delBtn.addEventListener("click", () => {
+              state.boxes.splice(idx, 1);
+              renderBoxes();
+              renderSidebar();
+            });
+            actions.appendChild(delBtn);
+          }
+
+          row.appendChild(info);
+          row.appendChild(actions);
+          el.boxList.appendChild(row);
+        }
+      }
+
+      function loadPage(pageNum) {
+        state.currentPage = Math.max(1, Math.min(state.info.page_count, pageNum));
+        el.pageIndicator.textContent = `${state.currentPage} / ${state.info.page_count}`;
+        el.prevPage.disabled = state.currentPage <= 1;
+        el.nextPage.disabled = state.currentPage >= state.info.page_count;
+        el.pageImg.src = `/api/page/${state.currentPage}.png`;
+        applyZoom();
+        renderSidebar();
+      }
+
+      el.overlay.addEventListener("mousedown", (ev) => {
+        if (state.mode !== "draw" || ev.button !== 0) return;
+        const rect = el.overlay.getBoundingClientRect();
+        const sx = ev.clientX - rect.left;
+        const sy = ev.clientY - rect.top;
+        const ghost = document.createElement("div");
+        ghost.className = "box-el drawing";
+        ghost.style.left = sx + "px";
+        ghost.style.top = sy + "px";
+        ghost.style.width = "0px";
+        ghost.style.height = "0px";
+        el.overlay.appendChild(ghost);
+        state.dragging = { sx, sy, rect, ghost };
+      });
+
+      window.addEventListener("mousemove", (ev) => {
+        if (!state.dragging) return;
+        const { sx, sy, rect, ghost } = state.dragging;
+        const cx = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+        const cy = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
+        ghost.style.left = Math.min(sx, cx) + "px";
+        ghost.style.top = Math.min(sy, cy) + "px";
+        ghost.style.width = Math.abs(cx - sx) + "px";
+        ghost.style.height = Math.abs(cy - sy) + "px";
+      });
+
+      window.addEventListener("mouseup", (ev) => {
+        if (!state.dragging) return;
+        const { sx, sy, rect, ghost } = state.dragging;
+        ghost.remove();
+        state.dragging = null;
+
+        const cx = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+        const cy = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
+        if (Math.abs(cx - sx) < 6 || Math.abs(cy - sy) < 6) return;
+
+        const p = getCurrentPageInfo();
+        const x0 = +(Math.min(sx, cx) / rect.width * p.width).toFixed(2);
+        const y0 = +(Math.min(sy, cy) / rect.height * p.height).toFixed(2);
+        const x1 = +(Math.max(sx, cx) / rect.width * p.width).toFixed(2);
+        const y1 = +(Math.max(sy, cy) / rect.height * p.height).toFixed(2);
+        const newBox = {
+          page: state.currentPage,
+          bbox: [x0, y0, x1, y1],
+          rule: "manual",
+          text: "",
+          context: "[MANUAL]",
+          label: "[CENSURADO]",
+          source: "manual",
+          enabled: true,
+        };
+        state.boxes.push(newBox);
+        state.manualStack.push(newBox);
+        renderBoxes();
+        renderSidebar();
+      });
+
+      el.prevPage.addEventListener("click", () => loadPage(state.currentPage - 1));
+      el.nextPage.addEventListener("click", () => loadPage(state.currentPage + 1));
+      el.modeDraw.addEventListener("click", () => setMode("draw"));
+      el.modeToggle.addEventListener("click", () => setMode("toggle"));
+      el.zoomIn.addEventListener("click", () => { state.zoom = Math.min(2.5, +(state.zoom + 0.2).toFixed(2)); applyZoom(); });
+      el.zoomOut.addEventListener("click", () => { state.zoom = Math.max(0.5, +(state.zoom - 0.2).toFixed(2)); applyZoom(); });
+      el.undoBtn.addEventListener("click", () => {
+        const last = state.manualStack.pop();
+        if (!last) return;
+        const pos = state.boxes.indexOf(last);
+        if (pos >= 0) state.boxes.splice(pos, 1);
+        renderBoxes();
+        renderSidebar();
+      });
+
+      el.applyBtn.addEventListener("click", async () => {
+        el.applyBtn.disabled = true;
+        el.applyBtn.textContent = "Censurando y verificando...";
+        el.statusBox.className = "status-box";
+        const style = document.querySelector('input[name="style"]:checked').value;
+        try {
+          const resp = await fetch("/api/apply", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-NullPDF-Token": SESSION_TOKEN,
+            },
+            body: JSON.stringify({
+              boxes: state.boxes,
+              style,
+              attest: el.attestCheck.checked,
+              dpi: 250,
+              padding_pt: 2.5,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "Error al censurar");
+
+          if (data.passed) {
+            el.statusBox.className = "status-box ok";
+            el.statusBox.textContent = "";
+            const strong = document.createElement("strong");
+            strong.textContent = "Verificación OK (3 capas, 0 fugas)";
+            el.statusBox.appendChild(strong);
+            el.statusBox.appendChild(document.createElement("br"));
+            const summaryText = document.createTextNode(
+              `Páginas censuradas: ${data.redacted_pages.length ? data.redacted_pages.join(", ") : "ninguna"} · ` +
+              `Vectoriales intactas: ${data.preserved_pages.length ? data.preserved_pages.join(", ") : "ninguna"}`
+            );
+            el.statusBox.appendChild(summaryText);
+            el.statusBox.appendChild(document.createElement("br"));
+            el.statusBox.appendChild(
+              document.createTextNode(data.saved_to ? `Guardado en: ${data.saved_to}` : "Listo para descargar.")
+            );
+            const codeEl = document.createElement("code");
+            codeEl.textContent = `SHA-256: ${data.output_sha256}`;
+            el.statusBox.appendChild(codeEl);
+            const dlLink = document.createElement("a");
+            dlLink.className = "dl-link";
+            dlLink.href = data.download_url;
+            dlLink.download = data.download_name;
+            dlLink.textContent = `Descargar ${data.download_name}`;
+            el.statusBox.appendChild(dlLink);
+            // Trigger download automatically
+            const a = document.createElement("a");
+            a.href = data.download_url;
+            a.download = data.download_name;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+          } else {
+            el.statusBox.className = "status-box err";
+            const leakDetails = (data.leaks || []).map((l) => `[${l.layer}] ${l.location}`).join("; ");
+            el.statusBox.textContent = `ALERTA: Se detectaron posibles fugas (${data.leaks.length}): ${leakDetails}`;
+          }
+        } catch (err) {
+          el.statusBox.className = "status-box err";
+          el.statusBox.textContent = "Error: " + (err.message || err);
+        } finally {
+          el.applyBtn.disabled = false;
+          el.applyBtn.textContent = "Censurar y Verificar";
+        }
+      });
+
+      window.addEventListener("resize", () => { if (state.info) applyZoom(); });
+
+      async function boot() {
+        const res = await fetch("/api/info");
+        state.info = await res.json();
+        state.boxes = state.info.boxes || [];
+        el.fileName.textContent = `${state.info.filename} (${state.info.page_count} pág.)`;
+        if (state.info.metadata_findings && state.info.metadata_findings.length > 0) {
+          el.metaWarn.textContent = `· ${state.info.metadata_findings.length} metadato(s) serán purgados`;
+        }
+        loadPage(1);
+      }
+
+      boot().catch((err) => {
+        el.fileName.textContent = "Error cargando PDF: " + err;
+      });
+    })();
+  </script>
+</body>
+</html>

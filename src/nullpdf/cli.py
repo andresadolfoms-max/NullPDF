@@ -14,6 +14,7 @@ from nullpdf import __version__
 from nullpdf.detectors import scan_pdf
 from nullpdf.models import Plan, RedactionStyle
 from nullpdf.redactor import apply_redactions
+from nullpdf.ui_server import run_ui_server
 from nullpdf.verifier import verify_pdf
 
 app = typer.Typer(
@@ -259,3 +260,57 @@ def verify(
         raise typer.Exit(code=1)
 
     console.print("[green]AUDITORIA APROBADA: 0 fugas detectadas.[/green]")
+
+
+@app.command()
+def ui(
+    input_pdf: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="PDF de entrada a revisar.")],
+    output: Annotated[
+        Optional[Path],
+        typer.Option("--output", "-o", help="Ruta opcional para guardar directamente el PDF censurado."),
+    ] = None,
+    rules: Annotated[
+        Optional[list[str]],
+        typer.Option("--rules", "-r", help="Paquete(s) de reglas YAML (nombre o ruta)."),
+    ] = None,
+    terms: Annotated[
+        Optional[list[str]],
+        typer.Option("--terms", "-t", help="Termino(s) literal(es) a detectar."),
+    ] = None,
+    regex: Annotated[
+        Optional[list[str]],
+        typer.Option("--regex", help="Expresion(es) regular(es) personalizada(s)."),
+    ] = None,
+    no_default_rules: Annotated[
+        bool,
+        typer.Option("--no-default-rules", help="No cargar las reglas YAML por defecto."),
+    ] = False,
+    plugin: Annotated[
+        Optional[Path],
+        typer.Option("--plugin", help="Ruta explicita a un plugin detector Python (desactivado por defecto)."),
+    ] = None,
+    port: Annotated[
+        int,
+        typer.Option("--port", min=0, max=65535, help="Puerto local en 127.0.0.1 (0 = efimero)."),
+    ] = 0,
+    no_browser: Annotated[
+        bool,
+        typer.Option("--no-browser", help="No abrir automaticamente el navegador local."),
+    ] = False,
+) -> None:
+    """Abre el selector visual local (127.0.0.1) para revisar cajas y dibujar censuras manuales."""
+    if output is not None and input_pdf.resolve() == output.resolve():
+        console.print("[red]Error:[/red] No se permite modificar el PDF original in-place.")
+        raise typer.Exit(code=1)
+
+    run_ui_server(
+        input_pdf,
+        output_pdf=output,
+        rule_specs=rules,
+        terms=terms,
+        regexes=regex,
+        include_defaults=not no_default_rules,
+        plugin_path=plugin,
+        port=port,
+        open_browser=not no_browser,
+    )

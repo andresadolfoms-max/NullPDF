@@ -84,6 +84,9 @@ def test_scan_pii_standard_no_false_positives(fixtures: dict[str, Path]) -> None
     assert all(SAFE_UNLABELED_8_DIGITS not in t for t in detected_texts)
     # Date MUST NOT trigger phone or credit card
     assert all("2026-01-15" not in t for t in detected_texts)
+    # Credit card MUST NOT also emit any overlapping phone match (5 exact boxes total)
+    assert all(b.rule != "phone" or SYNTHETIC_PHONE in b.text for b in plan.boxes)
+    assert len(plan.boxes) == 5, f"Expected 5 exact boxes, got: {plan.boxes}"
 
 
 def test_scan_split_email_and_fragments(fixtures: dict[str, Path]) -> None:

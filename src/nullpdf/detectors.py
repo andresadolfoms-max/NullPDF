@@ -262,9 +262,18 @@ def _build_context(text: str, start: int, end: int, radius: int = 24) -> str:
     return text[lo:hi].replace("\n", " ").strip()
 
 
+def _bbox_contains(outer: BBox, inner: BBox, tol: float = 1.5) -> bool:
+    return (
+        inner[0] >= outer[0] - tol
+        and inner[1] >= outer[1] - tol
+        and inner[2] <= outer[2] + tol
+        and inner[3] <= outer[3] + tol
+    )
+
+
 def _dedupe_boxes(boxes: list[RedactionBox]) -> list[RedactionBox]:
     seen: set[tuple[int, str, str, tuple[float, float, float, float]]] = set()
-    out: list[RedactionBox] = []
+    unique: list[RedactionBox] = []
     for box in boxes:
         key = (
             box.page,
@@ -275,6 +284,18 @@ def _dedupe_boxes(boxes: list[RedactionBox]) -> list[RedactionBox]:
         if key in seen:
             continue
         seen.add(key)
+        unique.append(box)
+
+    # Suppress redundant unvalidated `phone` boxes completely inside validated numeric IDs
+    priority_rules = {"credit_card", "iban", "cuit_cuil"}
+    priority_boxes = [b for b in unique if b.rule in priority_rules]
+    out: list[RedactionBox] = []
+    for box in unique:
+        if box.rule == "phone" and any(
+            p.page == box.page and p.source == box.source and _bbox_contains(p.bbox, box.bbox)
+            for p in priority_boxes
+        ):
+            continue
         out.append(box)
     return out
 

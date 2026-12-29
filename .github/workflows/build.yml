@@ -1,0 +1,62 @@
+name: Build Standalone Binaries
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: nullpdf-windows-x64.exe
+            built_file: dist/nullpdf.exe
+          - os: ubuntu-latest
+            artifact_name: nullpdf-linux-x64
+            built_file: dist/nullpdf
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --dev --frozen
+
+      - name: Build with PyInstaller
+        run: uv run pyinstaller --clean nullpdf.spec
+
+      - name: Rename standalone binary
+        shell: bash
+        run: |
+          cp "${{ matrix.built_file }}" "dist/${{ matrix.artifact_name }}"
+          chmod +x "dist/${{ matrix.artifact_name }}" || true
+
+      - name: Smoke test binary (version + scan/apply/verify)
+        shell: bash
+        run: |
+          "./dist/${{ matrix.artifact_name }}" --version
+          uv run python tests/fixtures_gen.py tmp_smoke
+          "./dist/${{ matrix.artifact_name }}" scan tmp_smoke/01_pii_standard.pdf -o tmp_smoke/plan.json
+          "./dist/${{ matrix.artifact_name }}" apply tmp_smoke/01_pii_standard.pdf -o tmp_smoke/out.pdf --plan tmp_smoke/plan.json
+          "./dist/${{ matrix.artifact_name }}" verify tmp_smoke/out.pdf --plan tmp_smoke/plan.json
+          rm -rf tmp_smoke
+
+      - name: Upload standalone artifact (no public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/${{ matrix.artifact_name }}
+          retention-days: 30
