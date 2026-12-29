@@ -1,177 +1,238 @@
 # NullPDF
 
-**Censurador destructivo y verificable de PDFs — 100% local/offline, sin telemetría y Open Source.**
+[English](README.md) | [Español](README.es.md)
 
-NullPDF elimina información sensible de documentos PDF de forma **irreversible** (destrucción selectiva híbrida por rasterización) y verifica forensemente el resultado en **3 capas** para garantizar cero fugas ocultas en texto lógico, estructura interna o streams crudos.
+**Destructive and forensically verifiable PDF redactor — 100% offline, zero telemetry, Open Source.**
 
----
+<!-- TODO: add screenshot/GIF of nullpdf ui + verify -->
 
-## Características principales
+## Why NullPDF Exists
 
-- **100% offline y privado:** sin OCR, sin IA/LLM en la nube, sin telemetría ni sincronización externa.
-- **Destrucción selectiva híbrida:**
-  - Las páginas **con** cajas de censura se rasterizan (250–300 DPI por defecto), se enmascaran de forma opaca (negro sólido o modo ahorrador de tinta) y se reconstruyen **sin capa de texto**.
-  - Las páginas **sin** censuras se copian en modo vectorial intacto (preservando texto seleccionable y tamaño liviano).
-- **Soporte robusto de geometría hostil:** páginas rotadas (`/Rotate 90/180/270`), `/CropBox` desplazados, emails partidos entre líneas y fragmentos `BT..ET` separados.
-- **Purga estructural:** reconstruye siempre un PDF limpio (`pikepdf.Pdf.new()`), eliminando historial incremental, objetos huérfanos, `docinfo`, XMP, **todas** las anotaciones (`/Annots`: notas, comentarios y enlaces `/URI` con tokens) por defecto salvo `--keep-links`, `/AcroForm`, `/Outlines`, `/EmbeddedFiles`, `/StructTreeRoot`, `/PieceInfo`, `/OCProperties` (forzando rasterización desde el PDF original en páginas con capas OCG para mantener invisibles las capas `OFF` y destruirlas del binario) y acciones activas.
-- **Privacidad por defecto:** el PDF censurado sale **100% anónimo**, sin ninguna huella ni metadato de NullPDF salvo que se pase explícitamente `--attest`.
-- **Modos de endurecimiento opcionales:** `--rasterize-all` (elimina también subsets `/ToUnicode` compartidos entre páginas) y `--paranoid` (activa `--rasterize-all` + jitter aleatorio criptográfico `+2..+12 pt` en el ancho de las cajas y normalización de altura en `/Link` contra ataques de *width-matching*).
-- **PDFs cifrados:** los PDFs con contraseña de propietario y apertura vacía se procesan normalmente; los protegidos con contraseña de usuario fallan de forma limpia (`exit 1`, sin traceback ni temporales residuales).
-- **Recibo forense y firma Ed25519:** genera opcionalmente `recibo.json` con SHA-256 de entrada/salida y firma criptográfica Ed25519 verificable.
-- **Selector visual híbrido local (`nullpdf ui`):** microservidor estrictamente en `127.0.0.1` (puerto efímero, cero llamadas externas) blindado contra DNS Rebinding, CSRF y lecturas cross-origin (`Host` exacto `127.0.0.1:<puerto>`, `Origin` + `Sec-Fetch-Site: same-origin` en `POST`, `X-NullPDF-Token` también en `/api/info` y `/api/page/*.png`, CSP con `nonce` por sesión, `CORP`/`COOP: same-origin`, `Content-Disposition` con allowlist y cierre ordenado ante `SIGINT`/`SIGTERM`).
-- **Motor de reglas YAML extensible:** paquetes incluidos `global_pii.yaml` (emails, tarjetas con Luhn, teléfonos, IBAN con mod-97) y `latam_ar.yaml` (CUIT/CUIL mod-11, DNI con contexto).
-- **Plugins seguros:** nunca carga código Python externo automáticamente; solo bajo el flag explícito `--plugin ruta.py`.
+Drawing a black rectangle over text in a PDF editor often leaves the underlying text, copyable characters, hidden `mailto:` links, incremental revision history, XMP metadata, or optional content layers intact. Sending sensitive documents to cloud redaction tools trades one privacy risk for another.
 
----
+NullPDF solves this with a deterministic, strictly local **4-stage pipeline**:
 
-## Requisitos y stack (dependencias 100% permisivas)
+1. **Detection (`scan`):** Reconstructs visual reading lines across 0/90/180/270-degree rotations, handles split/fragmented text runs, decodes PDF ISO 32000 `/ActualText` PUA glyphs (common in Google Docs / Skia exports), and inspects `/Annots` and metadata.
+2. **Selective Hybrid Rasterization (`apply`):** Pages **with** redaction boxes (or referencing hidden OCG layers) are rendered upright via `pypdfium2` at 250–300 DPI, opaquely masked with `Pillow` (solid black or ink-saver label mode), and rebuilt with **zero text layer**. Unredacted clean pages stay vectorial and selectable (unless `--rasterize-all` or `--paranoid` is enabled).
+3. **Structural Purge (`sanitizer`):** Reassembles into a brand-new `pikepdf.Pdf.new()`, stripping incremental updates, orphaned objects, `docinfo`, XMP, **all** `/Annots` by default (sticky notes, comments, `/URI` tokens — opt-in `--keep-links` for safe links on preserved pages), `/AcroForm`, `/Outlines`, `/EmbeddedFiles`, `/StructTreeRoot`, `/PieceInfo`, `/OCProperties`, and active actions.
+4. **3-Layer Forensic Verification (`verify`):** Re-opens the output and audits:
+   - `layer1_text`: `pdfplumber` logical text plus orientation-aware reconstruction.
+   - `layer2_structure`: `docinfo`, XMP, `/Annots`, `/Outlines`, `/AcroForm`, `/Names`, `/StructTreeRoot`, `/OCProperties`, `/OCG`, `/OCMD`.
+   - `layer3_raw_streams`: Decompressed streams and raw file bytes checked in UTF-8, UTF-16BE, and Latin-1.
 
-NullPDF **no** utiliza dependencias AGPL como `PyMuPDF`/`fitz`. Stack principal:
-
-- `pdfplumber` (MIT) — extracción y coordenadas exactas por carácter
-- `pypdfium2` (Apache-2.0 / BSD-3) + `Pillow` (HPND) — rasterización selectiva y enmascarado
-- `pikepdf` (MPL-2.0) — ensamblado limpio, purga estructural e inspección de streams
-- `typer` + `rich` (MIT) — CLI
-- `pyyaml` (MIT) — motor de reglas extensibles
-- `cryptography` (Apache-2.0 / BSD) — firmas Ed25519 opcionales
-- `fastapi` + `uvicorn` (MIT / BSD) — UI local en `127.0.0.1`
-- `pytest` + `reportlab` — testing adversario con PDFs sintéticos (sin datos reales)
-- `pyinstaller` — empaquetado standalone (Windows `.exe` y Linux)
+Repository: <https://github.com/andresadolfoms-max/NullPDF>
 
 ---
 
-## Instalación (desarrollo)
+## Installation and Quickstart
+
+### Standalone executables
+
+Build or download the platform binary (`nullpdf-windows-x64.exe` on Windows, `nullpdf-linux-x64` on Linux) produced by GitHub Actions (`.github/workflows/build.yml`). No Python installation is required to run standalone binaries.
+
+### From source with `uv`
 
 ```bash
+git clone https://github.com/andresadolfoms-max/NullPDF.git
+cd NullPDF
 uv sync --dev
 uv run nullpdf --version
 ```
 
----
-
-## Uso CLI
-
-### 1. Escanear y generar plan editable (`scan`)
+### Common commands
 
 ```bash
-uv run nullpdf scan documento.pdf -o plan.json
+# 1. Interactive local visual selector (127.0.0.1 ephemeral port, offline)
+nullpdf ui document.pdf -o redacted.pdf
+
+# 2. Scan with global_pii (default) + Argentina rules + plain-text word list
+nullpdf scan document.pdf --rules latam_ar --terms-file words.txt -o plan.json
+
+# 3. Apply destructive redaction (anonymous by default — zero NullPDF metadata)
+nullpdf apply document.pdf -o redacted.pdf --plan plan.json
+
+# Ink-saver mode (light background, border, rule label)
+nullpdf apply document.pdf -o redacted.pdf --plan plan.json --style ink-saver
+
+# Paranoid mode (rasterize all pages + random +2..12pt width jitter + /Link height normalization)
+nullpdf apply document.pdf -o redacted.pdf --plan plan.json --paranoid
+
+# Optional XMP attestation + SHA-256 receipt signed with Ed25519
+nullpdf apply document.pdf -o redacted.pdf --plan plan.json \
+  --attest \
+  --receipt receipt.json \
+  --sign-key private_ed25519.pem
+
+# 4. Forensic 3-layer verification (+ optional Ed25519 receipt validation)
+nullpdf verify redacted.pdf --plan plan.json --receipt receipt.json --pubkey public_ed25519.pub
 ```
 
-Opciones útiles:
-- `--rules ruta/mi_pais.yaml` — añade/combina paquetes YAML sobre `global_pii.yaml` (repetible)
-- `--terms "Nombre Secreto"` — añadir términos literales
-- `--regex "EXP-\d{6}"` — añadir regex personalizada
-- `--no-default-rules` — desactivar explícitamente `global_pii.yaml` (solo usar packs/términos pasados)
-- `--plugin mi_detector.py` — cargar un detector Python explícito (`detect(page_text, page_num, chars)`)
-
-### 2. Aplicar censura destructiva (`apply`)
-
-```bash
-# Anónimo por defecto (sin ninguna marca de NullPDF)
-uv run nullpdf apply documento.pdf -o documento_censurado.pdf --plan plan.json
-
-# Modo ahorrador de tinta + recibo firmado con Ed25519
-uv run nullpdf apply documento.pdf -o documento_censurado.pdf \
-  --plan plan.json \
-  --style ink-saver \
-  --receipt recibo.json \
-  --sign-key clave_privada.pem
-
-# Opcional: incluir sello XMP estándar de auditoría NullPDF
-uv run nullpdf apply documento.pdf -o documento_censurado.pdf --attest
-
-# Opcional: conservar enlaces /Link seguros en páginas no censuradas
-uv run nullpdf apply documento.pdf -o documento_censurado.pdf --keep-links
-
-# Máxima seguridad contra canales laterales (width-matching y subsets /ToUnicode)
-uv run nullpdf apply documento.pdf -o documento_censurado.pdf --paranoid
-```
-
-Flags de seguridad adicionales en `apply` y `ui`:
-- `--keep-links` — conserva **únicamente** enlaces `/Link` seguros (sin `mailto:` ni términos censurados) en páginas no censuradas. Por defecto se purgan **todas** las anotaciones en todas las páginas.
-- `--rasterize-all` — fuerza la rasterización de todas las páginas, eliminando subsets de fuentes `/ToUnicode` compartidos.
-- `--paranoid` — activa `--rasterize-all`, normaliza la altura de cajas `/Link` al texto superpuesto y añade jitter aleatorio (`+2..+12 pt`) al ancho derecho de cada caja.
-
-> NullPDF **nunca** modifica el PDF original in-place.
-
-### 3. Verificar forensemente en 3 capas (`verify`)
-
-```bash
-uv run nullpdf verify documento_censurado.pdf \
-  --plan plan.json \
-  --receipt recibo.json \
-  --pubkey clave_publica.pub
-```
-
-Capas inspeccionadas:
-1. **`layer1_text`**: texto lógico (`pdfplumber` + reconstrucción consciente de rotación 0/90/180/270°).
-2. **`layer2_structure`**: `docinfo`, XMP, `/Annots` (`/URI`, `/Contents`, etc.), `/Outlines`, `/AcroForm`, `/Names`, `/StructTreeRoot`, `/OCProperties`, `/OCG` y `/OCMD`.
-3. **`layer3_raw_streams`**: descompresión de todos los streams e inspección de bytes crudos en **UTF-8**, **UTF-16BE** y **Latin-1** (más lectura cruda del archivo en disco).
-
-Códigos de salida:
-- `0`: cero fugas detectadas (y hash/firma válidos si se especificó `--receipt` / `--pubkey`).
-- `1`: fuga detectada o hash/firma inválidos.
-
-### 4. Selector visual local (`ui`)
-
-```bash
-uv run nullpdf ui documento.pdf -o documento_censurado.pdf
-```
-
-Levanta la interfaz local en `http://127.0.0.1:<puerto-efímero>/` con blindaje anti-DNS-Rebinding (`Host` estricto), `Origin`/`Sec-Fetch-Site: same-origin` en `POST`, `X-NullPDF-Token` en todos los endpoints de datos e imágenes (cargadas vía `fetch` + `blob:`), CSP con `nonce` por sesión y `CORP`/`COOP: same-origin`:
-- Clic en cualquier caja auto-detectada para omitir falsos positivos.
-- Arrastrar con el mouse para dibujar cajas manuales (firmas, fotos, saldos, QR, escaneos).
-- Elegir estilo (**Negro clásico** o **Ahorrador de tinta**), `--keep-links`, `--rasterize-all` o `--paranoid`.
-- Advertencias visibles sobre anotaciones/enlaces detectados en el documento.
-- Casilla **desmarcada por defecto**: *Incluir sello de auditoría NullPDF en metadatos*.
-- Botón **Censurar y Verificar** con auditoría inmediata y descarga del PDF limpio.
+NullPDF **never** modifies the input PDF in-place.
 
 ---
 
-## Reglas YAML personalizadas
+## Rules and Word Lists Guide
 
-Ejemplo (`rules/mi_pais.yaml`):
+### Available rule packs
+
+Only `global_pii.yaml` is active by default to minimize false positives. All other packs are bundled and ready to stack via `--rules <name>` or UI checkboxes:
+
+| Pack | Scope | Highlights |
+| :--- | :--- | :--- |
+| `global_pii` *(default)* | Global | Emails, payment cards (`luhn`), international phones, IBAN (`iban`) |
+| `latam_ar` | Argentina | DNI (context), CUIT/CUIL (`mod11_ar`), CBU/CVU (`mod10_ar`), Alias (context) |
+| `es_eu` | Spain & EU | DNI/NIE (`es_dni`), CIF (`es_cif`), NSS (context), EU VAT (context) |
+| `us_pii` | United States | SSN (`us_ssn`), ITIN (`us_itin`), ABA Routing (`aba_routing` + context), US phone |
+| `br_pii` | Brazil | CPF and CNPJ (`mod11_br`) |
+| `mx_pii` | Mexico | CURP (`mx_curp`), RFC (context), CLABE (`mx_clabe`) |
+| `dev_secrets` | Engineering | AWS keys, GitHub tokens, Stripe live keys, JWTs, PEM headers, Slack/Discord tokens, sensitive URL params |
+| `finance_general` | Finance | SWIFT/BIC (context), contextual monetary amounts, BTC/ETH addresses |
+| `template_custom` | Template | Commented starter YAML ready to copy and adapt |
+
+### Where rules live (auto-discovery)
+
+NullPDF discovers YAML packs automatically without recompilation in this order:
+
+1. Bundled `rules/` directory (inside the repo or frozen binary).
+2. `./rules/` next to `nullpdf.exe` / `nullpdf` (when running a standalone binary).
+3. User configuration directory:
+   - Windows: `%APPDATA%\NullPDF\rules\`
+   - Linux: `~/.config/nullpdf/rules/`
+   - (Can be overridden via the `NULLPDF_RULES_DIR` environment variable.)
+
+User packs with the same `name` override bundled packs. Inspect every discovered pack and its exact path on disk with:
+
+```bash
+nullpdf rules list
+```
+
+### Selecting packs
+
+In the CLI, `--rules` stacks packs on top of `global_pii` (repeatable) and accepts short names or file paths:
+
+```bash
+nullpdf scan contract.pdf --rules latam_ar --rules dev_secrets -o plan.json
+nullpdf apply contract.pdf -o clean.pdf --rules ./custom_pack.yaml
+```
+
+In `nullpdf ui`, every discovered pack (bundled and user-installed) appears as a checkbox in the sidebar. By default only `global_pii` is checked.
+
+### Plain-text word lists (`--terms-file`)
+
+For non-technical users who want to redact names, clients, or internal labels without writing YAML or regex:
+
+```text
+# words.txt — one word or phrase per line
+# Lines starting with # and blank lines are ignored
+Jane Doe
+Acme Internal Project
+742 Evergreen Terrace
+```
+
+Pass `--terms-file` (repeatable) to `scan`, `apply`, or `ui`:
+
+```bash
+nullpdf scan document.pdf --terms-file words.txt -o plan.json
+nullpdf ui document.pdf --terms-file words.txt
+```
+
+Inside `nullpdf ui`, you can also type or paste terms directly into the **custom terms** box (comma- or newline-separated) and click **Re-escanear** without restarting the server.
+
+### Authoring custom YAML rules
+
+Copy [`rules/template_custom.yaml`](rules/template_custom.yaml) into your user rules directory, rename `name:`, and uncomment or add rules:
 
 ```yaml
-name: mi_pais
+name: my_company
 version: "1.0"
-description: "Reglas personalizadas"
+description: "Internal project codes and docket numbers"
 rules:
-  - id: id_fiscal
-    pattern: '(?<!\d)\d{2}-\d{8}-\d(?!\d)'
-    validator: mod11_ar        # validadores incluidos: luhn, mod11_ar, iban
-    near_keywords: ["CUIT", "Fiscal"]
-    window_chars: 30
-    label: "[ID]"
-    join_linebreaks: false
+  - id: internal_project_code
+    description: "Project codenames like PROJ-2026-042"
+    pattern: '\bPROJ-\d{4}-\d{3}\b'
+    validator: null        # optional built-in validator name
+    near_keywords: []      # optional context words required nearby
+    window_chars: 30       # character distance for near_keywords
+    label: "[PROJECT]"     # label used in --style ink-saver
+    join_linebreaks: false # join across soft line breaks when true
 ```
+
+Built-in mathematical validators:
+
+| Validator | Checks |
+| :--- | :--- |
+| `luhn` | Payment cards (13–19 digits, rejects uniform digits) |
+| `iban` | International Bank Account Numbers (ISO 7064 mod-97-10) |
+| `mod11_ar` | Argentine CUIT/CUIL (11 digits, AFIP mod-11) |
+| `mod10_ar` | Argentine CBU/CVU (22 digits, dual-block mod-10) |
+| `es_dni` | Spanish DNI / NIE (modulo-23 letter check) |
+| `es_cif` | Spanish CIF legal entity identifier |
+| `us_ssn` | US SSN valid area/group/serial ranges |
+| `us_itin` | US ITIN prefix and group ranges |
+| `aba_routing` | US 9-digit ABA routing transit checksum and prefix |
+| `mod11_br` | Brazilian CPF (11 digits) and CNPJ (14 digits) |
+| `mx_clabe` | Mexican 18-digit CLABE interbank code checksum |
+| `mx_curp` | Mexican 18-character CURP format and RENAPO check digit |
+
+Custom Python detectors are **never** loaded automatically. To run one explicitly:
+
+```bash
+nullpdf scan document.pdf --plugin path/to/detector.py
+```
+
+The module must define `detect(page_text, page_num, chars) -> list[dict]`.
+
+### 100% Manual Mode (no automatic rules)
+
+- CLI: pass `--manual` (alias for `--no-default-rules`) to `ui`, `scan`, or `apply`:
+  ```bash
+  nullpdf ui scanned_document.pdf --manual -o redacted.pdf
+  nullpdf scan document.pdf --manual -o empty_plan.json
+  ```
+- Web UI: click **"Modo 100 % Manual (quitar todas las reglas)"** to uncheck all rule packs and clear custom terms while preserving any boxes you drew manually.
 
 ---
 
-## Tests adversarios
+## Security Model and v1.0 Limitations
 
-Todos los PDFs de prueba se generan programáticamente con `reportlab` y `pikepdf` (cero datos reales):
+### Security protections
+
+- **Hidden OCG layers:** `/OCProperties` is purged and any page referencing `/OCG`/`/OCMD`/`/OC` is forcibly rasterized from the original PDF via `pypdfium2` so `OFF` layers stay invisible and are destroyed from the output binary.
+- **Annotations on preserved pages:** `strip_all_annots=True` is enforced across all pages by default (removing sticky notes, comments, and `/URI` tokens). Use `--keep-links` only when you explicitly want to keep non-`mailto:` `/Link` annotations on preserved pages.
+- **Local UI hardening (`127.0.0.1` ephemeral port):**
+  - Strict `Host` validation (`127.0.0.1:<port>`) against DNS Rebinding.
+  - Exact `Origin` and `Sec-Fetch-Site: same-origin` validation on state-changing requests.
+  - Per-session `X-NullPDF-Token` required on `/api/info`, `/api/page/*.png` (loaded via `fetch()` + `blob:`), `/api/rescan`, and `/api/apply`.
+  - Session CSP nonce (`script-src 'nonce-...'`), `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin`, and allowlist-sanitized `Content-Disposition`.
+  - Clean shutdown on `SIGINT` / `SIGTERM`.
+- **Privacy by default:** Zero telemetry, zero external network calls, and zero NullPDF fingerprint in the output PDF unless `--attest` is explicitly passed.
+- **Side-channel mitigation:** `--rasterize-all` removes shared `/ToUnicode` font subsets; `--paranoid` adds cryptographic width jitter (`+2..+12 pt`) and normalizes `/Link` box heights to match text boxes.
+- **Permissive dependency stack:** Zero AGPL dependencies (no `PyMuPDF`/`fitz`). Core libraries: `pdfplumber` (MIT), `pypdfium2` (Apache-2.0/BSD-3), `Pillow` (HPND), `pikepdf` (MPL-2.0), `typer`/`rich` (MIT), `pyyaml` (MIT), `cryptography` (Apache-2.0/BSD), `fastapi`/`uvicorn` (MIT/BSD).
+
+### Honest v1.0 limitations
+
+- **No OCR:** NullPDF does not run OCR on scanned images or rasterized PDFs. Use `nullpdf ui --manual` to draw boxes over text, signatures, faces, balances, or QR codes on scanned pages.
+- **No user-password decryption:** PDFs locked with an open (user) password fail cleanly with exit code `1` and an error message (no traceback or temporary file leak). Owner-password PDFs with an empty open password are processed normally.
+
+---
+
+## Development and Testing
+
+All test PDFs are generated synthetically with `reportlab` and `pikepdf` (no real personal data):
 
 ```bash
 uv run pytest -v
+uv run pyinstaller --clean --noconfirm nullpdf.spec
 ```
 
-La suite incluye 6 PDFs hostiles (PII estándar, email partido entre líneas/fragmentos, página rotada 90°/180°/270°, `mailto:` oculto en `/Annots`, fugas en XMP/`docinfo` y documento de 5 páginas selectivo), además de tests de `/CropBox` desplazado, bytes UTF-16BE en streams, firmas Ed25519 alteradas, CLI y servidor UI local.
+See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ---
 
-## Compilación standalone (Windows y Linux)
+## License and Copyright
 
-```bash
-uv run pyinstaller --clean nullpdf.spec
-```
+Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [LICENSE](LICENSE).
 
-En GitHub Actions (`.github/workflows/build.yml`) se compilan y suben como *artifacts* privados:
-- `nullpdf-windows-x64.exe`
-- `nullpdf-linux-x64`
+Copyright (C) 2026 Andrés Adolfo Moresco Skupieñ
 
----
-
-## Licencia
-
-Distribuido bajo la licencia **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. Consulta [LICENSE](LICENSE).
+Any fork or network service derived from NullPDF must remain free/open source under AGPLv3 and preserve copyright attribution.

@@ -44,12 +44,14 @@ jobs:
           cp "${{ matrix.built_file }}" "dist/${{ matrix.artifact_name }}"
           chmod +x "dist/${{ matrix.artifact_name }}" || true
 
-      - name: Smoke test binary (version + scan/apply/verify)
+      - name: Smoke test binary (version + rules list + scan/apply/verify)
         shell: bash
         run: |
           "./dist/${{ matrix.artifact_name }}" --version
+          "./dist/${{ matrix.artifact_name }}" rules list
           uv run python tests/fixtures_gen.py tmp_smoke
-          "./dist/${{ matrix.artifact_name }}" scan tmp_smoke/01_pii_standard.pdf -o tmp_smoke/plan.json
+          "./dist/${{ matrix.artifact_name }}" scan tmp_smoke/01_pii_standard.pdf --manual -o tmp_smoke/manual_plan.json
+          "./dist/${{ matrix.artifact_name }}" scan tmp_smoke/01_pii_standard.pdf --rules latam_ar -o tmp_smoke/plan.json
           "./dist/${{ matrix.artifact_name }}" apply tmp_smoke/01_pii_standard.pdf -o tmp_smoke/out.pdf --plan tmp_smoke/plan.json
           "./dist/${{ matrix.artifact_name }}" verify tmp_smoke/out.pdf --plan tmp_smoke/plan.json
           rm -rf tmp_smoke

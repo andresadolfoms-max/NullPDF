@@ -1,16 +1,16 @@
 [project]
 name = "nullpdf"
 version = "1.0.0"
-description = "Censurador destructivo y verificable de PDFs, 100% offline y Open Source."
+description = "Destructive and forensically verifiable PDF redactor, 100% offline and Open Source."
 readme = "README.md"
-license = { text = "AGPL-3.0-only" }
+license = { text = "AGPL-3.0-or-later" }
 requires-python = ">=3.11"
-authors = [{ name = "NullPDF Contributors" }]
+authors = [{ name = "Andrés Adolfo Moresco Skupieñ" }]
 keywords = ["pdf", "redaction", "privacy", "forensic", "offline", "security"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
-    "License :: OSI Approved :: GNU Affero General Public License v3",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Security",
@@ -29,6 +29,11 @@ dependencies = [
     "uvicorn>=0.30.0",
     "pydantic>=2.9.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/andresadolfoms-max/NullPDF"
+Repository = "https://github.com/andresadolfoms-max/NullPDF"
+Issues = "https://github.com/andresadolfoms-max/NullPDF/issues"
 
 [project.scripts]
 nullpdf = "nullpdf.cli:app"
