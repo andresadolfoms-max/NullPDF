@@ -20,6 +20,12 @@ from nullpdf import __version__, get_resource_path
 from nullpdf.detectors import scan_pdf
 from nullpdf.models import Plan, RedactionBox, RedactionStyle
 from nullpdf.redactor import apply_redactions, render_page_image
+from nullpdf.rules_engine import (
+    BASE_RULE_PACK,
+    list_bundled_rule_files,
+    load_rule_file,
+    resolve_rule_spec,
+)
 
 _CSP_HEADER = (
     "default-src 'self'; "
@@ -39,6 +45,54 @@ class UIApplyRequest(BaseModel):
     attest: bool = False
     dpi: int = Field(default=250, ge=72, le=600)
     padding_pt: float = Field(default=2.5, ge=0.0, le=20.0)
+
+
+class UIRescanRequest(BaseModel):
+    """Payload to re-run detection with toggled rule packs while preserving manual boxes."""
+
+    enabled_packs: list[str] = Field(default_factory=list)
+
+
+def _discover_available_packs(
+    rule_specs: list[str] | None,
+    active_pack_names: list[str],
+) -> tuple[list[dict[str, Any]], dict[str, Path]]:
+    """Build ordered list of bundled + user-supplied YAML packs and a name->path map."""
+    seen_paths: set[Path] = set()
+    packs: list[dict[str, Any]] = []
+    path_map: dict[str, Path] = {}
+    active_set = set(active_pack_names)
+
+    def _register(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved in seen_paths:
+            return
+        seen_paths.add(resolved)
+        try:
+            name, rules = load_rule_file(resolved)
+            rule_count = len(rules)
+        except Exception:
+            name = resolved.stem
+            rule_count = 0
+        key = name
+        path_map[key] = resolved
+        packs.append(
+            {
+                "id": key,
+                "name": name,
+                "filename": resolved.name,
+                "rule_count": rule_count,
+                "enabled": name in active_set,
+                "is_base": name == BASE_RULE_PACK,
+            }
+        )
+
+    for p in list_bundled_rule_files():
+        _register(p)
+    for spec in rule_specs or []:
+        _register(resolve_rule_spec(spec))
+
+    return packs, path_map
 
 
 def create_ui_app(
@@ -72,6 +126,13 @@ def create_ui_app(
     page_cache: dict[int, bytes] = {}
     downloads: dict[str, tuple[str, bytes]] = {}
     cache_lock = threading.Lock()
+    current_plan_state: dict[str, Any] = {
+        "rules_applied": list(initial_plan.rules_applied),
+        "metadata_findings": list(initial_plan.metadata_findings),
+    }
+    available_packs, pack_path_map = _discover_available_packs(
+        rule_specs, initial_plan.rules_applied
+    )
 
     html_path = get_resource_path("assets/ui.html")
     if not html_path.exists():
@@ -109,10 +170,50 @@ def create_ui_app(
             "save_to_disk": output_pdf is not None,
             "page_count": len(initial_plan.pages),
             "pages": [p.model_dump() for p in initial_plan.pages],
-            "rules_applied": initial_plan.rules_applied,
-            "metadata_findings": initial_plan.metadata_findings,
+            "rules_applied": current_plan_state["rules_applied"],
+            "available_packs": available_packs,
+            "terms": list(terms or []),
+            "metadata_findings": current_plan_state["metadata_findings"],
             "boxes": [b.model_dump() for b in initial_plan.boxes],
         }
+
+    @app.post("/api/rescan")
+    def rescan_from_ui(
+        payload: UIRescanRequest,
+        x_nullpdf_token: str | None = Header(default=None),
+    ) -> JSONResponse:
+        if not x_nullpdf_token or not secrets.compare_digest(x_nullpdf_token, session_token):
+            raise HTTPException(status_code=403, detail="Token de sesion invalido o faltante")
+
+        selected_specs: list[str] = []
+        for pack_id in payload.enabled_packs:
+            p = pack_path_map.get(pack_id)
+            if p is None:
+                raise HTTPException(status_code=400, detail=f"Pack de reglas desconocido: {pack_id}")
+            selected_specs.append(str(p))
+
+        rescanned = scan_pdf(
+            input_pdf,
+            rule_specs=selected_specs,
+            terms=terms,
+            regexes=regexes,
+            include_defaults=False,
+            plugin_path=plugin_path,
+        )
+        with cache_lock:
+            current_plan_state["rules_applied"] = list(rescanned.rules_applied)
+            current_plan_state["metadata_findings"] = list(rescanned.metadata_findings)
+            selected_set = set(payload.enabled_packs)
+            for item in available_packs:
+                item["enabled"] = item["id"] in selected_set
+
+        return JSONResponse(
+            {
+                "rules_applied": rescanned.rules_applied,
+                "metadata_findings": rescanned.metadata_findings,
+                "boxes": [b.model_dump() for b in rescanned.boxes],
+            }
+        )
 
     @app.get("/api/page/{page_num}.png")
     def get_page_png(page_num: int) -> Response:
@@ -137,7 +238,11 @@ def create_ui_app(
         if not x_nullpdf_token or not secrets.compare_digest(x_nullpdf_token, session_token):
             raise HTTPException(status_code=403, detail="Token de sesion invalido o faltante")
 
-        updated_plan = initial_plan.model_copy(update={"boxes": payload.boxes})
+        with cache_lock:
+            active_rules_applied = list(current_plan_state["rules_applied"])
+        updated_plan = initial_plan.model_copy(
+            update={"boxes": payload.boxes, "rules_applied": active_rules_applied}
+        )
 
         if output_pdf is not None:
             target_path = Path(output_pdf).resolve()

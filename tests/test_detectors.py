@@ -175,7 +175,192 @@ def test_build_rules_custom_yaml(tmp_path: Path) -> None:
         "    label: '[TICKET]'\n",
         encoding="utf-8",
     )
+    # Default: stacks custom pack on top of global_pii.yaml
     names, rules = build_rules(rule_specs=[str(custom)])
-    assert names == ["acme"]
-    assert len(rules) == 1
-    assert rules[0].label == "[TICKET]"
+    assert names == ["global_pii", "acme"]
+    assert any(r.rule_id == "email" for r in rules)
+    assert any(r.rule_id == "ticket_id" and r.label == "[TICKET]" for r in rules)
+
+    # Explicit --no-default-rules: loads only custom pack
+    names_only, rules_only = build_rules(rule_specs=[str(custom)], include_defaults=False)
+    assert names_only == ["acme"]
+    assert len(rules_only) == 1
+    assert rules_only[0].label == "[TICKET]"
+
+
+def test_rules_stack_latam_ar_on_global_pii_and_dedupe() -> None:
+    names, rules = build_rules(rule_specs=["latam_ar"])
+    assert names == ["global_pii", "latam_ar"]
+    ids = {r.rule_id for r in rules}
+    assert {"email", "credit_card", "phone", "iban", "cuit_cuil", "dni_ar"}.issubset(ids)
+
+    # Deduplicated if global_pii is also explicitly repeated
+    names_dup, _ = build_rules(rule_specs=["global_pii", "latam_ar"])
+    assert names_dup == ["global_pii", "latam_ar"]
+
+    # Disabled defaults loads only latam_ar
+    names_ar, rules_ar = build_rules(rule_specs=["latam_ar"], include_defaults=False)
+    assert names_ar == ["latam_ar"]
+    assert {r.rule_id for r in rules_ar} == {"cuit_cuil", "dni_ar"}
+
+
+def test_table_layout_cuit_phone_iban_luhn_decoy_and_hyphen_split_email(tmp_path: Path) -> None:
+    import io
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    from reportlab.platypus import Table, TableStyle
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    w, h = A4
+
+    # Page 1: Word/Docs-style table
+    data = [
+        ["Campo", "Valor"],
+        ["DNI", "DNI: 30.123.456"],
+        ["CUIT / CUIL", "20-30123456-3"],
+        ["Correo principal", "carlos.mendez.prueba@ejemplo.com"],
+        ["Correo admin", "facturacion.interna@empresa-ficticia.org"],
+        ["Telefono", "+54 9 11 5555-0192"],
+        ["Tarjeta (Luhn valido)", "4532-0151-1283-0366"],
+        ["Expediente (senuelo)", "4532-0151-1283-0367"],
+        ["IBAN 1", "DE89 37040044 0532 0130 00"],
+        ["IBAN 2", "DE89 3704 0044 0532 0130 00"],
+    ]
+    tbl = Table(data, colWidths=[180, 300])
+    tbl.setStyle(
+        TableStyle(
+            [
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+                ("FONTNAME", (0, 0), (-1, -1), "Helvetica"),
+                ("FONTSIZE", (0, 0), (-1, -1), 10),
+            ]
+        )
+    )
+    tbl.wrapOn(c, w, h)
+    tbl.drawOn(c, 50, h - 260)
+    c.showPage()
+
+    # Page 2: Clean public text
+    c.setFont("Helvetica", 11)
+    c.drawString(60, h - 100, "Pagina publica sin datos personales.")
+    c.showPage()
+
+    # Page 3: Email split by hyphen at end of line
+    c.setFont("Helvetica", 11)
+    c.drawString(60, h - 140, "Soporte: soporte.pagos.guayaba@dominio-largo-")
+    c.drawString(60, h - 156, "prueba.com")
+    c.showPage()
+    c.save()
+
+    pdf_path = tmp_path / "docs_table.pdf"
+    pdf_path.write_bytes(buf.getvalue())
+
+    # Pass ONLY latam_ar -> must automatically combine global_pii as base
+    plan = scan_pdf(pdf_path, rule_specs=["latam_ar"])
+    assert plan.rules_applied == ["global_pii", "latam_ar"]
+
+    pairs = {(b.page, b.rule, b.text) for b in plan.boxes}
+    assert (1, "dni_ar", "30.123.456") in pairs
+    assert (1, "cuit_cuil", "20-30123456-3") in pairs
+    assert (1, "email", "carlos.mendez.prueba@ejemplo.com") in pairs
+    assert (1, "email", "facturacion.interna@empresa-ficticia.org") in pairs
+    assert (1, "phone", "+54 9 11 5555-0192") in pairs
+    assert (1, "credit_card", "4532-0151-1283-0366") in pairs
+    assert (1, "iban", "DE89 37040044 0532 0130 00") in pairs
+    assert (1, "iban", "DE89 3704 0044 0532 0130 00") in pairs
+
+    # Hyphen-wrapped email on page 3 produces 2 line boxes
+    p3_email_boxes = [
+        b
+        for b in plan.boxes
+        if b.page == 3 and b.rule == "email" and b.text == "soporte.pagos.guayaba@dominio-largo-prueba.com"
+    ]
+    assert len(p3_email_boxes) == 2
+
+    # Page 2 has zero detections
+    assert all(b.page != 2 for b in plan.boxes)
+
+    # Invalid Luhn decoy MUST NOT match credit_card OR phone
+    assert all("4532-0151-1283-0367" not in b.text for b in plan.boxes)
+    assert all("0151-1283-0367" not in b.text for b in plan.boxes)
+    assert all("4532-0151-1283" not in b.text or b.rule == "credit_card" for b in plan.boxes)
+
+    # DNI with dots MUST NOT falsely trigger phone
+    assert all(not (b.rule == "phone" and "30.123.456" in b.text) for b in plan.boxes)
+
+
+def test_actualtext_pua_glyph_decoding(tmp_path: Path) -> None:
+    """Google Docs/Skia-style PUA glyphs wrapped in /ActualText must be decoded back to '-', '+'."""
+    tounicode = (
+        "/CIDInit /ProcSet findresource begin\n"
+        "12 dict begin\n"
+        "begincmap\n"
+        "1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+        "4 beginbfchar\n"
+        "<0001> <E088>\n"  # PUA alternate for '-'
+        "<0002> <E09D>\n"  # PUA alternate for '+'
+        "<0003> <0020>\n"  # space
+        "endbfchar\n"
+        "1 beginbfrange\n"
+        "<0010> <0019> <0030>\n"  # digits 0..9
+        "endbfrange\n"
+        "endcmap\n"
+        "end\n"
+    ).encode("ascii")
+
+    def enc_digits(s: str) -> str:
+        return "".join(f"{0x0010 + int(ch):04X}" for ch in s)
+
+    # Encode CUIT "20-30123456-3" and phone "+54 9 11 5555-0192" using PUA <0001>/<0002>
+    content = (
+        "BT /F1 12 Tf 72 700 Td "
+        f"<{enc_digits('20')}> Tj "
+        "/Span <</ActualText (-)>> BDC <0001> Tj EMC "
+        f"<{enc_digits('30123456')}> Tj "
+        "/Span <</ActualText (-)>> BDC <0001> Tj EMC "
+        f"<{enc_digits('3')}> Tj ET\n"
+        "BT /F1 12 Tf 72 670 Td "
+        "/Span <</ActualText (+)>> BDC <0002> Tj EMC "
+        f"<{enc_digits('54')}0003{enc_digits('9')}0003{enc_digits('11')}0003{enc_digits('5555')}> Tj "
+        "/Span <</ActualText (-)>> BDC <0001> Tj EMC "
+        f"<{enc_digits('0192')}> Tj ET\n"
+    ).encode("ascii")
+
+    pdf = pikepdf.Pdf.new()
+    desc_font = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name("/Font"),
+            Subtype=pikepdf.Name("/CIDFontType2"),
+            BaseFont=pikepdf.Name("/AAAAAA+FakeInter"),
+            CIDSystemInfo=pikepdf.Dictionary(
+                Registry="Adobe", Ordering="Identity", Supplement=0
+            ),
+            DW=600,
+        )
+    )
+    font = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name("/Font"),
+            Subtype=pikepdf.Name("/Type0"),
+            BaseFont=pikepdf.Name("/AAAAAA+FakeInter"),
+            Encoding=pikepdf.Name("/Identity-H"),
+            DescendantFonts=pikepdf.Array([desc_font]),
+            ToUnicode=pdf.make_stream(tounicode),
+        )
+    )
+    page_dict = pikepdf.Dictionary(
+        Type=pikepdf.Name("/Page"),
+        MediaBox=pikepdf.Array([0, 0, 612, 792]),
+        Resources=pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font)),
+        Contents=pdf.make_stream(content),
+    )
+    pdf.pages.append(pikepdf.Page(pdf.make_indirect(page_dict)))
+    pdf_path = tmp_path / "pua_actualtext.pdf"
+    pdf.save(pdf_path)
+
+    plan = scan_pdf(pdf_path, rule_specs=["latam_ar"])
+    texts = {(b.rule, b.text) for b in plan.boxes}
+    assert ("cuit_cuil", "20-30123456-3") in texts
+    assert ("phone", "+54 9 11 5555-0192") in texts

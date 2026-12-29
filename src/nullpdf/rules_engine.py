@@ -191,27 +191,50 @@ def load_rule_file(path: Path) -> tuple[str, list[CompiledRule]]:
     return pack_name, compiled
 
 
+BASE_RULE_PACK = "global_pii"
+
+
 def build_rules(
     rule_specs: list[str] | None = None,
     terms: list[str] | None = None,
     regexes: list[str] | None = None,
     include_defaults: bool = True,
 ) -> tuple[list[str], list[CompiledRule]]:
-    """Load YAML rule packs plus ad-hoc literal terms and regex patterns."""
+    """Load YAML rule packs plus ad-hoc literal terms and regex patterns.
+
+    When `include_defaults=True`:
+      - If `rule_specs` is omitted, all bundled YAML packs are loaded.
+      - If `rule_specs` is provided, `global_pii.yaml` is ALWAYS loaded first as base
+        and the requested packs are stacked/combined on top (deduplicated by resolved path).
+    When `include_defaults=False` (`--no-default-rules`), only explicitly specified
+    packs/terms/regexes are loaded.
+    """
     applied_names: list[str] = []
     rules: list[CompiledRule] = []
+    loaded_paths: set[Path] = set()
+
+    def _add_pack_path(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved in loaded_paths:
+            return
+        loaded_paths.add(resolved)
+        pack_name, pack_rules = load_rule_file(resolved)
+        applied_names.append(pack_name)
+        rules.extend(pack_rules)
 
     if rule_specs:
+        if include_defaults:
+            try:
+                base_path = resolve_rule_spec(BASE_RULE_PACK)
+            except FileNotFoundError:
+                base_path = None
+            if base_path is not None:
+                _add_pack_path(base_path)
         for spec in rule_specs:
-            path = resolve_rule_spec(spec)
-            pack_name, pack_rules = load_rule_file(path)
-            applied_names.append(pack_name)
-            rules.extend(pack_rules)
+            _add_pack_path(resolve_rule_spec(spec))
     elif include_defaults:
         for path in list_bundled_rule_files():
-            pack_name, pack_rules = load_rule_file(path)
-            applied_names.append(pack_name)
-            rules.extend(pack_rules)
+            _add_pack_path(path)
 
     for idx, term in enumerate(terms or [], start=1):
         cleaned = term.strip()

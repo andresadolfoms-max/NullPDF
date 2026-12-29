@@ -50,7 +50,7 @@ def scan(
     ] = None,
     rules: Annotated[
         Optional[list[str]],
-        typer.Option("--rules", "-r", help="Paquete(s) de reglas YAML (nombre o ruta)."),
+        typer.Option("--rules", "-r", help="Paquete(s) de reglas YAML adicionales (se combinan con global_pii)."),
     ] = None,
     terms: Annotated[
         Optional[list[str]],
@@ -62,7 +62,7 @@ def scan(
     ] = None,
     no_default_rules: Annotated[
         bool,
-        typer.Option("--no-default-rules", help="No cargar las reglas YAML por defecto."),
+        typer.Option("--no-default-rules", help="Desactivar reglas globales por defecto (global_pii.yaml)."),
     ] = False,
     plugin: Annotated[
         Optional[Path],
@@ -108,7 +108,7 @@ def apply(
     ] = None,
     rules: Annotated[
         Optional[list[str]],
-        typer.Option("--rules", "-r", help="Paquete(s) de reglas YAML (si no se usa --plan)."),
+        typer.Option("--rules", "-r", help="Paquete(s) de reglas YAML adicionales (se combinan con global_pii)."),
     ] = None,
     terms: Annotated[
         Optional[list[str]],
@@ -120,7 +120,7 @@ def apply(
     ] = None,
     no_default_rules: Annotated[
         bool,
-        typer.Option("--no-default-rules", help="No cargar las reglas YAML por defecto."),
+        typer.Option("--no-default-rules", help="Desactivar reglas globales por defecto (global_pii.yaml)."),
     ] = False,
     style: Annotated[
         RedactionStyle,
@@ -271,7 +271,7 @@ def ui(
     ] = None,
     rules: Annotated[
         Optional[list[str]],
-        typer.Option("--rules", "-r", help="Paquete(s) de reglas YAML (nombre o ruta)."),
+        typer.Option("--rules", "-r", help="Paquete(s) de reglas YAML adicionales (se combinan con global_pii)."),
     ] = None,
     terms: Annotated[
         Optional[list[str]],
@@ -283,7 +283,7 @@ def ui(
     ] = None,
     no_default_rules: Annotated[
         bool,
-        typer.Option("--no-default-rules", help="No cargar las reglas YAML por defecto."),
+        typer.Option("--no-default-rules", help="Desactivar reglas globales por defecto (global_pii.yaml)."),
     ] = False,
     plugin: Annotated[
         Optional[Path],

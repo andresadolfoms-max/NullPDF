@@ -56,10 +56,10 @@ uv run nullpdf scan documento.pdf -o plan.json
 ```
 
 Opciones útiles:
-- `--rules global_pii --rules ruta/mi_pais.yaml` — seleccionar paquetes YAML
+- `--rules ruta/mi_pais.yaml` — añade/combina paquetes YAML sobre `global_pii.yaml` (repetible)
 - `--terms "Nombre Secreto"` — añadir términos literales
 - `--regex "EXP-\d{6}"` — añadir regex personalizada
-- `--no-default-rules` — omitir las reglas YAML incluidas
+- `--no-default-rules` — desactivar explícitamente `global_pii.yaml` (solo usar packs/términos pasados)
 - `--plugin mi_detector.py` — cargar un detector Python explícito (`detect(page_text, page_num, chars)`)
 
 ### 2. Aplicar censura destructiva (`apply`)

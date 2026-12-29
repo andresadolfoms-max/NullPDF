@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -527,6 +528,216 @@ def _load_explicit_plugin(plugin_path: Path) -> Any:
     return module
 
 
+def _decode_cmap_hex(hex_str: str) -> str:
+    raw = bytes.fromhex(hex_str)
+    if len(raw) == 0:
+        return ""
+    if len(raw) == 1:
+        return chr(raw[0])
+    return raw.decode("utf-16-be", errors="ignore")
+
+
+def _parse_tounicode_cmap(stream_bytes: bytes) -> tuple[dict[bytes, str], int]:
+    """Parse bfchar/bfrange entries from a PDF ToUnicode CMap stream."""
+    text = stream_bytes.decode("latin-1", errors="ignore")
+    mapping: dict[bytes, str] = {}
+    code_len = 2
+
+    for block in re.findall(r"beginbfchar(.*?)endbfchar", text, flags=re.DOTALL):
+        for src_hex, dst_hex in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            src_bytes = bytes.fromhex(src_hex)
+            code_len = len(src_bytes)
+            mapping[src_bytes] = _decode_cmap_hex(dst_hex)
+
+    for block in re.findall(r"beginbfrange(.*?)endbfrange", text, flags=re.DOTALL):
+        # Range mapped to array: <start> <end> [<dst1> <dst2> ...]
+        for start_hex, end_hex, arr_body in re.findall(
+            r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([^\]]*)\]",
+            block,
+            flags=re.DOTALL,
+        ):
+            width = len(start_hex) // 2
+            code_len = width
+            start_val = int(start_hex, 16)
+            end_val = int(end_hex, 16)
+            dsts = re.findall(r"<([0-9A-Fa-f]+)>", arr_body)
+            for offset, dst_hex in enumerate(dsts):
+                cur = start_val + offset
+                if cur > end_val:
+                    break
+                mapping[cur.to_bytes(width, "big")] = _decode_cmap_hex(dst_hex)
+
+        # Range mapped sequentially: <start> <end> <dst_start>
+        cleaned = re.sub(
+            r"<[0-9A-Fa-f]+>\s*<[0-9A-Fa-f]+>\s*\[[^\]]*\]",
+            "",
+            block,
+            flags=re.DOTALL,
+        )
+        for start_hex, end_hex, dst_hex in re.findall(
+            r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>",
+            cleaned,
+        ):
+            width = len(start_hex) // 2
+            code_len = width
+            start_val = int(start_hex, 16)
+            end_val = int(end_hex, 16)
+            dst_raw = bytes.fromhex(dst_hex)
+            dst_int = int.from_bytes(dst_raw, "big")
+            dst_width = len(dst_raw)
+            for cur in range(start_val, end_val + 1):
+                cur_dst = (dst_int + (cur - start_val)).to_bytes(dst_width, "big")
+                mapping[cur.to_bytes(width, "big")] = _decode_cmap_hex(cur_dst.hex())
+
+    return mapping, code_len
+
+
+def _build_page_actualtext_pua_map(
+    pk_page: pikepdf.Page,
+) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
+    """Extract (font_base_name, PUA_char) -> ActualText mappings from a PDF page.
+
+    PDF generators such as Google Docs / Skia emit OpenType alternate glyphs (e.g.
+    '-', '+', ':', '(', ')') as Private Use Area codepoints (U+E000..U+F8FF) wrapped
+    in `/Span << /ActualText (...) >> BDC ... EMC` operators. Resolving them directly
+    from the content stream restores exact punctuation without hardcoded font tables.
+    """
+    by_font: dict[tuple[str, str], str] = {}
+    candidates_global: dict[str, set[str]] = {}
+    visited_forms: set[tuple[int, int]] = set()
+    cmap_cache: dict[tuple[int, int], tuple[dict[bytes, str], int, str]] = {}
+
+    def _get_font_info(font_dict: Any) -> tuple[dict[bytes, str], int, str] | None:
+        if not isinstance(font_dict, pikepdf.Dictionary):
+            return None
+        og = font_dict.objgen
+        if og != (0, 0) and og in cmap_cache:
+            return cmap_cache[og]
+        base_font = str(font_dict.get("/BaseFont", "")).lstrip("/")
+        tu = font_dict.get("/ToUnicode")
+        if tu is None:
+            return None
+        try:
+            tu_bytes = tu.read_bytes()
+        except Exception:
+            return None
+        cmap, code_len = _parse_tounicode_cmap(tu_bytes)
+        if str(font_dict.get("/Subtype", "")) != "/Type0" and code_len not in (1, 2):
+            code_len = 1
+        info = (cmap, code_len, base_font)
+        if og != (0, 0):
+            cmap_cache[og] = info
+        return info
+
+    def _record_raw(raw_bytes: bytes, font_info: tuple[dict[bytes, str], int, str], actual: str) -> None:
+        cmap, code_len, base_font = font_info
+        if not actual or not raw_bytes:
+            return
+        if len(raw_bytes) % code_len != 0:
+            return
+        decoded_chars = [
+            cmap.get(raw_bytes[i : i + code_len], "")
+            for i in range(0, len(raw_bytes), code_len)
+        ]
+        decoded = "".join(decoded_chars)
+        if len(decoded) == 1 and 0xE000 <= ord(decoded) <= 0xF8FF:
+            if base_font:
+                by_font[(base_font, decoded)] = actual
+            candidates_global.setdefault(decoded, set()).add(actual)
+
+    def _walk_stream(owner: Any, resources: Any) -> None:
+        res_dict = resources if isinstance(resources, pikepdf.Dictionary) else pikepdf.Dictionary()
+        fonts = res_dict.get("/Font", pikepdf.Dictionary())
+        xobjects = res_dict.get("/XObject", pikepdf.Dictionary())
+
+        try:
+            instructions = list(pikepdf.parse_content_stream(owner))
+        except Exception:
+            return
+
+        current_font: str | None = None
+        actual_stack: list[str | None] = []
+
+        for operands, operator in instructions:
+            op = str(operator)
+            if op == "Tf" and len(operands) >= 1:
+                current_font = str(operands[0])
+            elif op == "BDC":
+                actual: str | None = None
+                if len(operands) >= 2 and isinstance(operands[1], pikepdf.Dictionary):
+                    at_obj = operands[1].get("/ActualText")
+                    if at_obj is not None:
+                        actual = str(at_obj)
+                actual_stack.append(actual)
+            elif op == "BMC":
+                actual_stack.append(None)
+            elif op == "EMC":
+                if actual_stack:
+                    actual_stack.pop()
+            elif op in ("Tj", "TJ") and current_font and actual_stack:
+                active_actual = next((a for a in reversed(actual_stack) if a is not None), None)
+                if active_actual is None:
+                    continue
+                font_info = _get_font_info(fonts.get(current_font))
+                if font_info is None:
+                    continue
+                if op == "Tj" and len(operands) >= 1 and isinstance(operands[0], pikepdf.String):
+                    _record_raw(bytes(operands[0]), font_info, active_actual)
+                elif op == "TJ" and len(operands) >= 1 and isinstance(operands[0], pikepdf.Array):
+                    for item in operands[0]:
+                        if isinstance(item, pikepdf.String):
+                            _record_raw(bytes(item), font_info, active_actual)
+            elif op == "Do" and len(operands) >= 1:
+                xobj = xobjects.get(str(operands[0]))
+                if isinstance(xobj, pikepdf.Stream) and str(xobj.get("/Subtype", "")) == "/Form":
+                    og = xobj.objgen
+                    if og != (0, 0):
+                        if og in visited_forms:
+                            continue
+                        visited_forms.add(og)
+                    nested_res = xobj.get("/Resources") or res_dict
+                    _walk_stream(xobj, nested_res)
+
+    _walk_stream(pk_page, pk_page.get("/Resources"))
+    global_map = {ch: next(iter(vals)) for ch, vals in candidates_global.items() if len(vals) == 1}
+    return by_font, global_map
+
+
+def _normalize_pua_chars(
+    chars: list[dict[str, Any]],
+    by_font: dict[tuple[str, str], str],
+    global_map: dict[str, str],
+) -> list[dict[str, Any]]:
+    if not by_font and not global_map:
+        return chars
+    out: list[dict[str, Any]] = []
+    for ch in chars:
+        txt = ch.get("text")
+        if txt and len(txt) == 1 and 0xE000 <= ord(txt) <= 0xF8FF:
+            fname = str(ch.get("fontname") or "")
+            mapped = by_font.get((fname, txt))
+            if mapped is None:
+                # pdfplumber sometimes prefixes subset tags differently; also check unambiguous global map
+                mapped = global_map.get(txt)
+            if mapped is not None:
+                nc = dict(ch)
+                nc["text"] = mapped
+                out.append(nc)
+                continue
+        out.append(ch)
+    return out
+
+
+def _extract_pua_maps_by_page(
+    pdf_path: Path,
+) -> list[tuple[dict[tuple[str, str], str], dict[str, str]]]:
+    maps: list[tuple[dict[tuple[str, str], str], dict[str, str]]] = []
+    with pikepdf.open(pdf_path) as pk_pdf:
+        for pk_page in pk_pdf.pages:
+            maps.append(_build_page_actualtext_pua_map(pk_page))
+    return maps
+
+
 def scan_pdf(
     pdf_path: Path,
     rule_specs: list[str] | None = None,
@@ -554,6 +765,7 @@ def scan_pdf(
 
     pages_info: list[PageInfo] = []
     all_boxes: list[RedactionBox] = []
+    pua_maps = _extract_pua_maps_by_page(pdf_path)
 
     with pdfplumber.open(pdf_path) as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
@@ -590,13 +802,16 @@ def scan_pdf(
             else:
                 shifted_chars = page.chars
 
-            lines = reconstruct_visual_lines(shifted_chars)
+            by_font, global_map = pua_maps[page_num - 1] if page_num - 1 < len(pua_maps) else ({}, {})
+            normalized_chars = _normalize_pua_chars(shifted_chars, by_font, global_map)
+
+            lines = reconstruct_visual_lines(normalized_chars)
             page_boxes = _scan_lines_for_rules(lines, rules, page_num, pw, ph)
             all_boxes.extend(page_boxes)
 
             if plugin_mod is not None:
                 joined_text = "\n".join(ln.text for ln in lines)
-                plugin_hits = plugin_mod.detect(joined_text, page_num, shifted_chars) or []
+                plugin_hits = plugin_mod.detect(joined_text, page_num, normalized_chars) or []
                 for hit in plugin_hits:
                     if isinstance(hit, RedactionBox):
                         all_boxes.append(hit)
@@ -629,10 +844,13 @@ def scan_pdf(
 
 
 def extract_all_oriented_text(pdf_path: Path) -> list[tuple[int, str]]:
-    """Extract orientation-aware reconstructed text per page (handles 0/90/180/270 deg)."""
+    """Extract orientation-aware reconstructed text per page (handles 0/90/180/270 deg + ActualText PUA)."""
     out: list[tuple[int, str]] = []
+    pua_maps = _extract_pua_maps_by_page(Path(pdf_path))
     with pdfplumber.open(pdf_path) as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
-            lines = reconstruct_visual_lines(page.chars)
+            by_font, global_map = pua_maps[page_num - 1] if page_num - 1 < len(pua_maps) else ({}, {})
+            normalized_chars = _normalize_pua_chars(page.chars, by_font, global_map)
+            lines = reconstruct_visual_lines(normalized_chars)
             out.append((page_num, "\n".join(ln.text for ln in lines)))
     return out

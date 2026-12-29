@@ -101,3 +101,37 @@ def test_ui_apply_and_download_verified_anonymous(fixtures: dict[str, Path], tmp
     out_pdf.write_bytes(dl.content)
     rep = verify_pdf(out_pdf, terms=[SYNTHETIC_EMAIL])
     assert rep.passed is True
+
+
+def test_ui_pack_toggles_rescan_and_terms(fixtures: dict[str, Path]) -> None:
+    app = create_ui_app(
+        fixtures["pii_standard"],
+        rule_specs=["latam_ar"],
+        terms=["DOCUMENTO DE PRUEBA"],
+    )
+    client = TestClient(app)
+
+    token = _extract_session_token(client.get("/").text)
+    info = client.get("/api/info").json()
+    assert info["rules_applied"] == ["global_pii", "latam_ar", "cli_terms"]
+    assert info["terms"] == ["DOCUMENTO DE PRUEBA"]
+    packs = {p["id"]: p for p in info["available_packs"]}
+    assert packs["global_pii"]["enabled"] is True
+    assert packs["latam_ar"]["enabled"] is True
+
+    # CSRF check on /api/rescan
+    assert client.post("/api/rescan", json={"enabled_packs": ["latam_ar"]}).status_code == 403
+
+    # Re-scan keeping only latam_ar (plus active --terms)
+    r_rescan = client.post(
+        "/api/rescan",
+        headers={"X-NullPDF-Token": token},
+        json={"enabled_packs": ["latam_ar"]},
+    )
+    assert r_rescan.status_code == 200, r_rescan.text
+    data = r_rescan.json()
+    rules_found = {b["rule"] for b in data["boxes"]}
+    assert "cuit_cuil" in rules_found
+    assert "dni_ar" in rules_found
+    assert "email" not in rules_found
+    assert any(r.startswith("term:") for r in rules_found)

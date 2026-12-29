@@ -275,6 +275,21 @@
     }
     .hint { color: var(--muted); font-size: 11.5px; }
     .empty-msg { color: var(--muted); font-size: 12px; text-align: center; padding: 18px 8px; }
+    .pack-list { display: flex; flex-direction: column; gap: 5px; margin-bottom: 8px; }
+    .pack-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      cursor: pointer;
+    }
+    .pack-item input { margin-right: 6px; accent-color: var(--accent); }
+    .pack-meta { color: var(--muted); font-size: 11px; }
   </style>
 </head>
 <body>
@@ -336,6 +351,13 @@
       </div>
 
       <div class="side-section">
+        <h3>Paquetes de reglas</h3>
+        <div class="pack-list" id="packList"></div>
+        <button class="btn" id="rescanBtn" style="width:100%;">Re-escanear con packs seleccionados</button>
+        <div class="hint" id="termsInfo" style="margin-top:6px;"></div>
+      </div>
+
+      <div class="side-section">
         <h3>Cajas en esta página (<span id="activeCount">0</span> activas)</h3>
         <div class="hint" id="globalSummary">0 cajas totales</div>
       </div>
@@ -381,6 +403,9 @@
         activeCount: document.getElementById("activeCount"),
         globalSummary: document.getElementById("globalSummary"),
         attestCheck: document.getElementById("attestCheck"),
+        packList: document.getElementById("packList"),
+        rescanBtn: document.getElementById("rescanBtn"),
+        termsInfo: document.getElementById("termsInfo"),
         applyBtn: document.getElementById("applyBtn"),
         statusBox: document.getElementById("statusBox"),
       };
@@ -662,6 +687,65 @@
         }
       });
 
+      function renderPacks() {
+        el.packList.innerHTML = "";
+        const packs = state.info.available_packs || [];
+        for (const pack of packs) {
+          const label = document.createElement("label");
+          label.className = "pack-item";
+          const left = document.createElement("span");
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.value = pack.id;
+          cb.checked = !!pack.enabled;
+          cb.dataset.packId = pack.id;
+          left.appendChild(cb);
+          left.appendChild(document.createTextNode(pack.is_base ? `${pack.name} (base)` : pack.name));
+          const meta = document.createElement("span");
+          meta.className = "pack-meta";
+          meta.textContent = `${pack.rule_count} reglas`;
+          label.appendChild(left);
+          label.appendChild(meta);
+          el.packList.appendChild(label);
+        }
+        const terms = state.info.terms || [];
+        el.termsInfo.textContent = terms.length ? `Términos activos (--terms): ${terms.join(", ")}` : "";
+      }
+
+      el.rescanBtn.addEventListener("click", async () => {
+        const selected = Array.from(el.packList.querySelectorAll('input[type="checkbox"]:checked'))
+          .map((cb) => cb.value);
+        el.rescanBtn.disabled = true;
+        el.rescanBtn.textContent = "Re-escaneando...";
+        try {
+          const resp = await fetch("/api/rescan", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-NullPDF-Token": SESSION_TOKEN,
+            },
+            body: JSON.stringify({ enabled_packs: selected }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "Error al re-escanear");
+          // Preserve manual boxes drawn by the user
+          const manualBoxes = state.boxes.filter((b) => b.source === "manual");
+          state.boxes = [...(data.boxes || []), ...manualBoxes];
+          state.info.metadata_findings = data.metadata_findings || [];
+          el.metaWarn.textContent = state.info.metadata_findings.length
+            ? `· ${state.info.metadata_findings.length} metadato(s) serán purgados`
+            : "";
+          renderBoxes();
+          renderSidebar();
+        } catch (err) {
+          el.statusBox.className = "status-box err";
+          el.statusBox.textContent = "Error al re-escanear: " + (err.message || err);
+        } finally {
+          el.rescanBtn.disabled = false;
+          el.rescanBtn.textContent = "Re-escanear con packs seleccionados";
+        }
+      });
+
       window.addEventListener("resize", () => { if (state.info) applyZoom(); });
 
       async function boot() {
@@ -672,6 +756,7 @@
         if (state.info.metadata_findings && state.info.metadata_findings.length > 0) {
           el.metaWarn.textContent = `· ${state.info.metadata_findings.length} metadato(s) serán purgados`;
         }
+        renderPacks();
         loadPage(1);
       }
 
