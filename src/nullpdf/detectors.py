@@ -536,18 +536,46 @@ def scan_pdf(
 
     with pdfplumber.open(pdf_path) as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
-            pw = float(page.width)
-            ph = float(page.height)
+            # Intersect CropBox with MediaBox in visual top-left space so coords match pypdfium2
+            mb = getattr(page, "mediabox", page.bbox) or page.bbox
+            cb = getattr(page, "cropbox", mb) or mb
+            # pdfplumber exposes mediabox/cropbox already in visual top-left coordinates
+            eff_x0 = max(float(mb[0]), float(cb[0]))
+            eff_y0 = max(float(mb[1]), float(cb[1]))
+            eff_x1 = min(float(mb[2]), float(cb[2]))
+            eff_y1 = min(float(mb[3]), float(cb[3]))
+            if eff_x1 <= eff_x0 or eff_y1 <= eff_y0:
+                eff_x0, eff_y0, eff_x1, eff_y1 = (
+                    float(page.bbox[0]),
+                    float(page.bbox[1]),
+                    float(page.bbox[2]),
+                    float(page.bbox[3]),
+                )
+            pw = eff_x1 - eff_x0
+            ph = eff_y1 - eff_y0
             rot = int(page.rotation or 0) % 360
             pages_info.append(PageInfo(page=page_num, width=pw, height=ph, rotation=rot))
 
-            lines = reconstruct_visual_lines(page.chars)
+            # Shift chars into CropBox-origin visual space matching pypdfium2 render()
+            if eff_x0 != 0.0 or eff_y0 != 0.0:
+                shifted_chars = []
+                for ch in page.chars:
+                    sc = dict(ch)
+                    sc["x0"] = float(ch["x0"]) - eff_x0
+                    sc["x1"] = float(ch["x1"]) - eff_x0
+                    sc["top"] = float(ch["top"]) - eff_y0
+                    sc["bottom"] = float(ch["bottom"]) - eff_y0
+                    shifted_chars.append(sc)
+            else:
+                shifted_chars = page.chars
+
+            lines = reconstruct_visual_lines(shifted_chars)
             page_boxes = _scan_lines_for_rules(lines, rules, page_num, pw, ph)
             all_boxes.extend(page_boxes)
 
             if plugin_mod is not None:
                 joined_text = "\n".join(ln.text for ln in lines)
-                plugin_hits = plugin_mod.detect(joined_text, page_num, page.chars) or []
+                plugin_hits = plugin_mod.detect(joined_text, page_num, shifted_chars) or []
                 for hit in plugin_hits:
                     if isinstance(hit, RedactionBox):
                         all_boxes.append(hit)

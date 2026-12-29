@@ -7,10 +7,14 @@ from typing import Annotated, Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from nullpdf import __version__
 from nullpdf.detectors import scan_pdf
+from nullpdf.models import Plan, RedactionStyle
+from nullpdf.redactor import apply_redactions
+from nullpdf.verifier import verify_pdf
 
 app = typer.Typer(
     name="nullpdf",
@@ -91,3 +95,167 @@ def scan(
         f"[green]Plan guardado en:[/green] {out_path} "
         f"({len(plan.boxes)} cajas, {len(plan.metadata_findings)} hallazgos en metadatos)"
     )
+
+
+@app.command()
+def apply(
+    input_pdf: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="PDF original (nunca se modifica).")],
+    output: Annotated[Path, typer.Option("--output", "-o", help="PDF censurado de salida.")],
+    plan_file: Annotated[
+        Optional[Path],
+        typer.Option("--plan", "-p", exists=True, dir_okay=False, help="Plan JSON generado por `nullpdf scan`."),
+    ] = None,
+    rules: Annotated[
+        Optional[list[str]],
+        typer.Option("--rules", "-r", help="Paquete(s) de reglas YAML (si no se usa --plan)."),
+    ] = None,
+    terms: Annotated[
+        Optional[list[str]],
+        typer.Option("--terms", "-t", help="Termino(s) literal(es) a censurar."),
+    ] = None,
+    regex: Annotated[
+        Optional[list[str]],
+        typer.Option("--regex", help="Expresion(es) regular(es) personalizada(s)."),
+    ] = None,
+    no_default_rules: Annotated[
+        bool,
+        typer.Option("--no-default-rules", help="No cargar las reglas YAML por defecto."),
+    ] = False,
+    style: Annotated[
+        RedactionStyle,
+        typer.Option("--style", help="Estilo visual: black o ink-saver."),
+    ] = "black",
+    dpi: Annotated[
+        int,
+        typer.Option("--dpi", min=72, max=600, help="Resolucion de rasterizacion para paginas censuradas."),
+    ] = 250,
+    padding: Annotated[
+        float,
+        typer.Option("--padding", min=0.0, help="Padding de seguridad en puntos PDF."),
+    ] = 2.5,
+    attest: Annotated[
+        bool,
+        typer.Option("--attest", help="Inyectar sello XMP NullPDF (desactivado por defecto por privacidad)."),
+    ] = False,
+    receipt: Annotated[
+        Optional[Path],
+        typer.Option("--receipt", help="Guardar recibo forense JSON con SHA-256."),
+    ] = None,
+    sign_key: Annotated[
+        Optional[Path],
+        typer.Option("--sign-key", exists=True, dir_okay=False, help="Clave privada Ed25519 (PEM) para firmar el recibo."),
+    ] = None,
+    plugin: Annotated[
+        Optional[Path],
+        typer.Option("--plugin", help="Ruta explicita a un plugin detector Python (desactivado por defecto)."),
+    ] = None,
+) -> None:
+    """Aplica censura destructiva selectiva, purga estructural y verificacion forense."""
+    if input_pdf.resolve() == output.resolve():
+        console.print("[red]Error:[/red] No se permite modificar el PDF original in-place.")
+        raise typer.Exit(code=1)
+
+    loaded_plan: Plan | None = None
+    if plan_file is not None:
+        loaded_plan = Plan.model_validate_json(plan_file.read_text(encoding="utf-8"))
+
+    result = apply_redactions(
+        input_pdf,
+        output,
+        plan=loaded_plan,
+        rule_specs=rules,
+        terms=terms,
+        regexes=regex,
+        include_defaults=not no_default_rules,
+        plugin_path=plugin,
+        style=style,
+        dpi=dpi,
+        padding_pt=padding,
+        attest=attest,
+        receipt_path=receipt,
+        sign_key_path=sign_key,
+    )
+
+    console.print(
+        f"[bold]Salida:[/bold] {result.output_path} | "
+        f"Paginas censuradas: {result.redacted_pages or 'ninguna'} | "
+        f"Paginas vectoriales intactas: {result.preserved_pages or 'ninguna'}"
+    )
+    console.print(f"[dim]SHA-256 original:[/dim] {result.input_sha256}")
+    console.print(f"[dim]SHA-256 salida:  [/dim] {result.output_sha256}")
+    if result.receipt_path:
+        signed_label = " (firmado Ed25519)" if (result.receipt and result.receipt.signature) else ""
+        console.print(f"[green]Recibo guardado en:[/green] {result.receipt_path}{signed_label}")
+
+    if not result.verification.passed:
+        console.print("[red]VERIFICACION FALLIDA: se detectaron posibles fugas.[/red]")
+        for leak in result.verification.leaks:
+            console.print(
+                f"  - {rich_escape(f'[{leak.layer}] {leak.location}: {leak.term!r} ({leak.detail})')}"
+            )
+        raise typer.Exit(code=1)
+
+    console.print("[green]VERIFICACION OK: 0 fugas detectadas en 3 capas forenses.[/green]")
+
+
+@app.command()
+def verify(
+    pdf_path: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="PDF censurado a auditar.")],
+    terms: Annotated[
+        Optional[list[str]],
+        typer.Option("--terms", "-t", help="Termino(s) prohibido(s) a buscar."),
+    ] = None,
+    regex: Annotated[
+        Optional[list[str]],
+        typer.Option("--regex", help="Expresion(es) regular(es) prohibida(s)."),
+    ] = None,
+    plan_file: Annotated[
+        Optional[Path],
+        typer.Option("--plan", "-p", exists=True, dir_okay=False, help="Plan JSON cuyos textos no deben aparecer."),
+    ] = None,
+    rules: Annotated[
+        Optional[list[str]],
+        typer.Option("--rules", "-r", help="Paquete(s) de reglas YAML a auditar."),
+    ] = None,
+    receipt: Annotated[
+        Optional[Path],
+        typer.Option("--receipt", exists=True, dir_okay=False, help="Recibo forense JSON a validar."),
+    ] = None,
+    pubkey: Annotated[
+        Optional[Path],
+        typer.Option("--pubkey", exists=True, dir_okay=False, help="Clave publica Ed25519 (PEM) para validar firma."),
+    ] = None,
+) -> None:
+    """Audita un PDF censurado en 3 capas (texto, estructura y streams crudos)."""
+    loaded_plan: Plan | None = None
+    if plan_file is not None:
+        loaded_plan = Plan.model_validate_json(plan_file.read_text(encoding="utf-8"))
+
+    report = verify_pdf(
+        pdf_path,
+        terms=terms,
+        regexes=regex,
+        plan=loaded_plan,
+        rule_specs=rules,
+        receipt_path=receipt,
+        pubkey_path=pubkey,
+    )
+
+    if report.receipt_checked:
+        hash_status = "[green]VALIDO[/green]" if report.receipt_hash_valid else "[red]INVALIDO[/red]"
+        console.print(f"Hash SHA-256 del recibo: {hash_status}")
+    if report.signature_checked:
+        sig_status = "[green]VALIDA[/green]" if report.signature_valid else "[red]INVALIDA[/red]"
+        console.print(f"Firma Ed25519: {sig_status}")
+
+    if report.leaks:
+        console.print(f"[red]FUGAS DETECTADAS ({len(report.leaks)}):[/red]")
+        for leak in report.leaks:
+            console.print(
+                f"  - {rich_escape(f'[{leak.layer}] {leak.location}: {leak.term!r} — {leak.detail}')}"
+            )
+
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+    console.print("[green]AUDITORIA APROBADA: 0 fugas detectadas.[/green]")
