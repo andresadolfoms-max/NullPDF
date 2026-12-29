@@ -4,7 +4,8 @@
 
 **Censurador destructivo y verificable de PDFs — 100 % offline, sin telemetría y Open Source.**
 
-<!-- TODO: agregar captura/GIF de nullpdf ui + verify -->
+![NullPDF Demo](assets/demo.gif)
+*Censura interactiva 100 % offline (`nullpdf ui`) con detección automática de PII, dibujo de cajas manuales y verificación forense de 3 capas (`nullpdf verify`).*
 
 ## Qué es NullPDF y por qué existe
 

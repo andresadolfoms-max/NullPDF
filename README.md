@@ -4,7 +4,8 @@
 
 **Destructive and forensically verifiable PDF redactor — 100% offline, zero telemetry, Open Source.**
 
-<!-- TODO: add screenshot/GIF of nullpdf ui + verify -->
+![NullPDF Demo](assets/demo.gif)
+*Offline interactive redaction (`nullpdf ui`) with automatic PII detection, manual box drawing, and 3-layer forensic verification (`nullpdf verify`).*
 
 ## Why NullPDF Exists
 
