@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>NullPDF — Selector Visual Local</title>
+  <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAlklEQVR4nO2XMQqAMAxF04+7ODm7ezlP4uW6OzuJJ1AUhBpaEdREaN5Whb6HEamOGGVVL/Qh8zS6cA1JecwBSXnMBWk5j3Aa8uQ7oAFUrBYQAMo9oEjdaLvhVZHvm/tPoH1ZfrUnSBlYANkIlMEvA3zio/GE1J7ODiSkDCyAsh/BzP7VJNnc+wg0Ig4n+AVJ+SlAKoI7VkzsLUBjVVd1AAAAAElFTkSuQmCC" />
   <style>
     :root {
       --bg: #0f1117;
@@ -182,15 +183,17 @@
       border-left: 1px solid var(--border);
       display: flex;
       flex-direction: column;
-      overflow: hidden;
+      overflow-y: auto;
+      min-height: 0;
     }
     .side-section {
-      padding: 14px 16px;
+      padding: 10px 14px;
       border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
     }
     .side-section h3 {
-      margin: 0 0 10px 0;
-      font-size: 12px;
+      margin: 0 0 7px 0;
+      font-size: 11px;
       text-transform: uppercase;
       letter-spacing: 0.6px;
       color: var(--muted);
@@ -214,21 +217,30 @@
     .radio-card small { color: var(--muted); font-size: 11px; }
     .check-row {
       display: flex;
-      gap: 8px;
+      gap: 7px;
       align-items: flex-start;
-      margin-top: 12px;
-      font-size: 12.5px;
+      margin-top: 7px;
+      font-size: 11.5px;
       color: var(--text);
       cursor: pointer;
     }
     .check-row input { margin-top: 2px; accent-color: var(--accent); }
     .box-list {
-      flex: 1;
+      flex: 1 0 auto;
+      min-height: 52px;
+      max-height: 150px;
       overflow-y: auto;
-      padding: 10px 14px;
+      padding: 8px 12px;
       display: flex;
       flex-direction: column;
-      gap: 7px;
+      gap: 5px;
+    }
+    .apply-section {
+      position: sticky;
+      bottom: 0;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      z-index: 2;
     }
     .list-item {
       background: var(--panel-alt);
@@ -255,6 +267,7 @@
       line-height: 1.45;
       border: 1px solid var(--border);
       background: var(--panel-alt);
+      overflow-wrap: anywhere;
       display: none;
     }
     .status-box.ok { border-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.12); color: #bbf7d0; display: block; }
@@ -275,7 +288,7 @@
     }
     .hint { color: var(--muted); font-size: 11.5px; }
     .empty-msg { color: var(--muted); font-size: 12px; text-align: center; padding: 18px 8px; }
-    .pack-list { display: flex; flex-direction: column; gap: 5px; margin-bottom: 8px; max-height: 170px; overflow-y: auto; padding-right: 2px; }
+    .pack-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; max-height: 118px; overflow-y: auto; padding-right: 2px; }
     .pack-item {
       display: flex;
       align-items: center;
@@ -292,11 +305,11 @@
     .pack-meta { color: var(--muted); font-size: 11px; flex-shrink: 0; }
     .terms-input {
       width: 100%;
-      min-height: 54px;
-      max-height: 110px;
+      min-height: 38px;
+      max-height: 84px;
       resize: vertical;
-      margin: 6px 0 8px 0;
-      padding: 6px 8px;
+      margin: 4px 0 6px 0;
+      padding: 5px 8px;
       border-radius: 6px;
       border: 1px solid var(--border);
       background: var(--panel-alt);
@@ -420,7 +433,7 @@
 
       <div class="box-list" id="boxList"></div>
 
-      <div class="side-section">
+      <div class="side-section apply-section">
         <button class="btn btn-primary" id="applyBtn">Censurar y Verificar</button>
         <div class="status-box" id="statusBox"></div>
       </div>
