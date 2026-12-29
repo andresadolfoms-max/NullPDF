@@ -290,6 +290,21 @@
     }
     .pack-item input { margin-right: 6px; accent-color: var(--accent); }
     .pack-meta { color: var(--muted); font-size: 11px; }
+    .warn-box {
+      display: none;
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.12);
+      color: #fde68a;
+      font-size: 11.5px;
+      line-height: 1.35;
+      max-height: 92px;
+      overflow-y: auto;
+    }
+    .warn-box.show { display: block; }
+    .warn-box ul { margin: 4px 0 0 16px; padding: 0; }
   </style>
 </head>
 <body>
@@ -345,9 +360,26 @@
         </div>
 
         <label class="check-row">
+          <input type="checkbox" id="keepLinksCheck" />
+          <span>Conservar enlaces seguros en páginas no censuradas (--keep-links)</span>
+        </label>
+
+        <label class="check-row">
+          <input type="checkbox" id="rasterizeAllCheck" />
+          <span>Rasterizar todas las páginas (--rasterize-all)</span>
+        </label>
+
+        <label class="check-row">
+          <input type="checkbox" id="paranoidCheck" />
+          <span>Modo paranoico: rasterizar todo + jitter de ancho (--paranoid)</span>
+        </label>
+
+        <label class="check-row">
           <input type="checkbox" id="attestCheck" />
           <span>Incluir sello de auditoría NullPDF en metadatos (XMP opcional)</span>
         </label>
+
+        <div class="warn-box" id="annotWarnBox"></div>
       </div>
 
       <div class="side-section">
@@ -371,7 +403,7 @@
     </aside>
   </div>
 
-  <script>
+  <script nonce="__NULLPDF_CSP_NONCE__">
     (() => {
       const SESSION_TOKEN = "__NULLPDF_SESSION_TOKEN__";
       const state = {
@@ -382,6 +414,7 @@
         mode: "draw", // "draw" | "toggle"
         manualStack: [],
         dragging: null,
+        pageBlobUrls: {},
       };
 
       const el = {
@@ -402,7 +435,11 @@
         boxList: document.getElementById("boxList"),
         activeCount: document.getElementById("activeCount"),
         globalSummary: document.getElementById("globalSummary"),
+        keepLinksCheck: document.getElementById("keepLinksCheck"),
+        rasterizeAllCheck: document.getElementById("rasterizeAllCheck"),
+        paranoidCheck: document.getElementById("paranoidCheck"),
         attestCheck: document.getElementById("attestCheck"),
+        annotWarnBox: document.getElementById("annotWarnBox"),
         packList: document.getElementById("packList"),
         rescanBtn: document.getElementById("rescanBtn"),
         termsInfo: document.getElementById("termsInfo"),
@@ -536,12 +573,55 @@
         }
       }
 
-      function loadPage(pageNum) {
+      function renderAnnotationWarnings() {
+        const warnings = (state.info && state.info.annotation_warnings) || [];
+        el.annotWarnBox.textContent = "";
+        if (warnings.length === 0) {
+          el.annotWarnBox.classList.remove("show");
+          return;
+        }
+        el.annotWarnBox.classList.add("show");
+        const title = document.createElement("strong");
+        title.textContent = `Advertencia: ${warnings.length} anotación(es)/enlace(s) detectado(s) (se purgarán por defecto):`;
+        el.annotWarnBox.appendChild(title);
+        const ul = document.createElement("ul");
+        for (const w of warnings.slice(0, 8)) {
+          const li = document.createElement("li");
+          li.textContent = w;
+          ul.appendChild(li);
+        }
+        if (warnings.length > 8) {
+          const more = document.createElement("li");
+          more.textContent = `...y ${warnings.length - 8} más.`;
+          ul.appendChild(more);
+        }
+        el.annotWarnBox.appendChild(ul);
+      }
+
+      async function loadPage(pageNum) {
         state.currentPage = Math.max(1, Math.min(state.info.page_count, pageNum));
         el.pageIndicator.textContent = `${state.currentPage} / ${state.info.page_count}`;
         el.prevPage.disabled = state.currentPage <= 1;
         el.nextPage.disabled = state.currentPage >= state.info.page_count;
-        el.pageImg.src = `/api/page/${state.currentPage}.png`;
+        const targetPage = state.currentPage;
+        try {
+          let blobUrl = state.pageBlobUrls[targetPage];
+          if (!blobUrl) {
+            const resp = await fetch(`/api/page/${targetPage}.png`, {
+              headers: { "X-NullPDF-Token": SESSION_TOKEN },
+            });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const blob = await resp.blob();
+            blobUrl = URL.createObjectURL(blob);
+            state.pageBlobUrls[targetPage] = blobUrl;
+          }
+          if (state.currentPage === targetPage) {
+            el.pageImg.src = blobUrl;
+          }
+        } catch (err) {
+          el.statusBox.className = "status-box err";
+          el.statusBox.textContent = "Error cargando imagen de página: " + (err.message || err);
+        }
         applyZoom();
         renderSidebar();
       }
@@ -618,6 +698,12 @@
         renderSidebar();
       });
 
+      el.paranoidCheck.addEventListener("change", () => {
+        if (el.paranoidCheck.checked) {
+          el.rasterizeAllCheck.checked = true;
+        }
+      });
+
       el.applyBtn.addEventListener("click", async () => {
         el.applyBtn.disabled = true;
         el.applyBtn.textContent = "Censurando y verificando...";
@@ -634,6 +720,9 @@
               boxes: state.boxes,
               style,
               attest: el.attestCheck.checked,
+              keep_links: el.keepLinksCheck.checked,
+              rasterize_all: el.rasterizeAllCheck.checked,
+              paranoid: el.paranoidCheck.checked,
               dpi: 250,
               padding_pt: 2.5,
             }),
@@ -732,9 +821,11 @@
           const manualBoxes = state.boxes.filter((b) => b.source === "manual");
           state.boxes = [...(data.boxes || []), ...manualBoxes];
           state.info.metadata_findings = data.metadata_findings || [];
+          state.info.annotation_warnings = data.annotation_warnings || [];
           el.metaWarn.textContent = state.info.metadata_findings.length
             ? `· ${state.info.metadata_findings.length} metadato(s) serán purgados`
             : "";
+          renderAnnotationWarnings();
           renderBoxes();
           renderSidebar();
         } catch (err) {
@@ -747,17 +838,33 @@
       });
 
       window.addEventListener("resize", () => { if (state.info) applyZoom(); });
+      window.addEventListener("beforeunload", () => {
+        for (const url of Object.values(state.pageBlobUrls)) {
+          URL.revokeObjectURL(url);
+        }
+      });
 
       async function boot() {
-        const res = await fetch("/api/info");
+        const res = await fetch("/api/info", {
+          headers: { "X-NullPDF-Token": SESSION_TOKEN },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         state.info = await res.json();
         state.boxes = state.info.boxes || [];
+        const defs = state.info.defaults || {};
+        el.keepLinksCheck.checked = !!defs.keep_links;
+        el.rasterizeAllCheck.checked = !!defs.rasterize_all;
+        el.paranoidCheck.checked = !!defs.paranoid;
+        if (el.paranoidCheck.checked) {
+          el.rasterizeAllCheck.checked = true;
+        }
         el.fileName.textContent = `${state.info.filename} (${state.info.page_count} pág.)`;
         if (state.info.metadata_findings && state.info.metadata_findings.length > 0) {
           el.metaWarn.textContent = `· ${state.info.metadata_findings.length} metadato(s) serán purgados`;
         }
+        renderAnnotationWarnings();
         renderPacks();
-        loadPage(1);
+        await loadPage(1);
       }
 
       boot().catch((err) => {

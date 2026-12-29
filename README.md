@@ -13,10 +13,12 @@ NullPDF elimina información sensible de documentos PDF de forma **irreversible*
   - Las páginas **con** cajas de censura se rasterizan (250–300 DPI por defecto), se enmascaran de forma opaca (negro sólido o modo ahorrador de tinta) y se reconstruyen **sin capa de texto**.
   - Las páginas **sin** censuras se copian en modo vectorial intacto (preservando texto seleccionable y tamaño liviano).
 - **Soporte robusto de geometría hostil:** páginas rotadas (`/Rotate 90/180/270`), `/CropBox` desplazados, emails partidos entre líneas y fragmentos `BT..ET` separados.
-- **Purga estructural:** reconstruye siempre un PDF limpio (`pikepdf.Pdf.new()`), eliminando historial incremental, objetos huérfanos, `docinfo`, XMP, `/Annots` en páginas censuradas (incluyendo enlaces `mailto:` ocultos), `/AcroForm`, `/Outlines`, `/EmbeddedFiles`, `/StructTreeRoot` y acciones activas.
+- **Purga estructural:** reconstruye siempre un PDF limpio (`pikepdf.Pdf.new()`), eliminando historial incremental, objetos huérfanos, `docinfo`, XMP, **todas** las anotaciones (`/Annots`: notas, comentarios y enlaces `/URI` con tokens) por defecto salvo `--keep-links`, `/AcroForm`, `/Outlines`, `/EmbeddedFiles`, `/StructTreeRoot`, `/PieceInfo`, `/OCProperties` (forzando rasterización desde el PDF original en páginas con capas OCG para mantener invisibles las capas `OFF` y destruirlas del binario) y acciones activas.
 - **Privacidad por defecto:** el PDF censurado sale **100% anónimo**, sin ninguna huella ni metadato de NullPDF salvo que se pase explícitamente `--attest`.
+- **Modos de endurecimiento opcionales:** `--rasterize-all` (elimina también subsets `/ToUnicode` compartidos entre páginas) y `--paranoid` (activa `--rasterize-all` + jitter aleatorio criptográfico `+2..+12 pt` en el ancho de las cajas y normalización de altura en `/Link` contra ataques de *width-matching*).
+- **PDFs cifrados:** los PDFs con contraseña de propietario y apertura vacía se procesan normalmente; los protegidos con contraseña de usuario fallan de forma limpia (`exit 1`, sin traceback ni temporales residuales).
 - **Recibo forense y firma Ed25519:** genera opcionalmente `recibo.json` con SHA-256 de entrada/salida y firma criptográfica Ed25519 verificable.
-- **Selector visual híbrido local (`nullpdf ui`):** microservidor estrictamente en `127.0.0.1` (puerto efímero, cero llamadas externas) para revisar/descartar falsos positivos y dibujar cajas manuales sobre firmas, fotos, saldos, QR o escaneos.
+- **Selector visual híbrido local (`nullpdf ui`):** microservidor estrictamente en `127.0.0.1` (puerto efímero, cero llamadas externas) blindado contra DNS Rebinding, CSRF y lecturas cross-origin (`Host` exacto `127.0.0.1:<puerto>`, `Origin` + `Sec-Fetch-Site: same-origin` en `POST`, `X-NullPDF-Token` también en `/api/info` y `/api/page/*.png`, CSP con `nonce` por sesión, `CORP`/`COOP: same-origin`, `Content-Disposition` con allowlist y cierre ordenado ante `SIGINT`/`SIGTERM`).
 - **Motor de reglas YAML extensible:** paquetes incluidos `global_pii.yaml` (emails, tarjetas con Luhn, teléfonos, IBAN con mod-97) y `latam_ar.yaml` (CUIT/CUIL mod-11, DNI con contexto).
 - **Plugins seguros:** nunca carga código Python externo automáticamente; solo bajo el flag explícito `--plugin ruta.py`.
 
@@ -77,7 +79,18 @@ uv run nullpdf apply documento.pdf -o documento_censurado.pdf \
 
 # Opcional: incluir sello XMP estándar de auditoría NullPDF
 uv run nullpdf apply documento.pdf -o documento_censurado.pdf --attest
+
+# Opcional: conservar enlaces /Link seguros en páginas no censuradas
+uv run nullpdf apply documento.pdf -o documento_censurado.pdf --keep-links
+
+# Máxima seguridad contra canales laterales (width-matching y subsets /ToUnicode)
+uv run nullpdf apply documento.pdf -o documento_censurado.pdf --paranoid
 ```
+
+Flags de seguridad adicionales en `apply` y `ui`:
+- `--keep-links` — conserva **únicamente** enlaces `/Link` seguros (sin `mailto:` ni términos censurados) en páginas no censuradas. Por defecto se purgan **todas** las anotaciones en todas las páginas.
+- `--rasterize-all` — fuerza la rasterización de todas las páginas, eliminando subsets de fuentes `/ToUnicode` compartidos.
+- `--paranoid` — activa `--rasterize-all`, normaliza la altura de cajas `/Link` al texto superpuesto y añade jitter aleatorio (`+2..+12 pt`) al ancho derecho de cada caja.
 
 > NullPDF **nunca** modifica el PDF original in-place.
 
@@ -92,7 +105,7 @@ uv run nullpdf verify documento_censurado.pdf \
 
 Capas inspeccionadas:
 1. **`layer1_text`**: texto lógico (`pdfplumber` + reconstrucción consciente de rotación 0/90/180/270°).
-2. **`layer2_structure`**: `docinfo`, XMP, `/Annots` (`/URI`, `/Contents`, etc.), `/Outlines`, `/AcroForm`, `/Names`, `/StructTreeRoot`.
+2. **`layer2_structure`**: `docinfo`, XMP, `/Annots` (`/URI`, `/Contents`, etc.), `/Outlines`, `/AcroForm`, `/Names`, `/StructTreeRoot`, `/OCProperties`, `/OCG` y `/OCMD`.
 3. **`layer3_raw_streams`**: descompresión de todos los streams e inspección de bytes crudos en **UTF-8**, **UTF-16BE** y **Latin-1** (más lectura cruda del archivo en disco).
 
 Códigos de salida:
@@ -105,10 +118,11 @@ Códigos de salida:
 uv run nullpdf ui documento.pdf -o documento_censurado.pdf
 ```
 
-Levanta la interfaz local en `http://127.0.0.1:<puerto-efímero>/` con CSP estricta y token de sesión CSRF:
+Levanta la interfaz local en `http://127.0.0.1:<puerto-efímero>/` con blindaje anti-DNS-Rebinding (`Host` estricto), `Origin`/`Sec-Fetch-Site: same-origin` en `POST`, `X-NullPDF-Token` en todos los endpoints de datos e imágenes (cargadas vía `fetch` + `blob:`), CSP con `nonce` por sesión y `CORP`/`COOP: same-origin`:
 - Clic en cualquier caja auto-detectada para omitir falsos positivos.
 - Arrastrar con el mouse para dibujar cajas manuales (firmas, fotos, saldos, QR, escaneos).
-- Elegir estilo (**Negro clásico** o **Ahorrador de tinta**).
+- Elegir estilo (**Negro clásico** o **Ahorrador de tinta**), `--keep-links`, `--rasterize-all` o `--paranoid`.
+- Advertencias visibles sobre anotaciones/enlaces detectados en el documento.
 - Casilla **desmarcada por defecto**: *Incluir sello de auditoría NullPDF en metadatos*.
 - Botón **Censurar y Verificar** con auditoría inmediata y descarga del PDF limpio.
 

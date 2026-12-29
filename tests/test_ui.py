@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from nullpdf.ui_server import create_ui_app
+from nullpdf.ui_server import _sanitize_download_filename, create_ui_app
 from nullpdf.verifier import verify_pdf
 from tests.fixtures_gen import SYNTHETIC_EMAIL, generate_all_fixtures
 
@@ -30,8 +30,15 @@ def test_ui_serves_offline_html_with_strict_csp(fixtures: dict[str, Path]) -> No
 
     resp = client.get("/")
     assert resp.status_code == 200
-    assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
+    csp = resp.headers.get("content-security-policy", "")
+    assert "default-src 'self'" in csp
+    assert resp.headers.get("cross-origin-resource-policy") == "same-origin"
+    assert resp.headers.get("cross-origin-opener-policy") == "same-origin"
+    m_nonce = re.search(r"script-src 'nonce-([^']+)'", csp)
+    assert m_nonce, f"Expected nonce in CSP script-src, got: {csp}"
+    assert "script-src 'unsafe-inline'" not in csp
     html = resp.text
+    assert f'<script nonce="{m_nonce.group(1)}">' in html
     assert "NullPDF" in html
     assert "http://" not in html and "https://" not in html, "UI HTML must make zero external calls"
     # Privacy default: attest checkbox must NOT be pre-checked
@@ -42,17 +49,26 @@ def test_ui_serves_offline_html_with_strict_csp(fixtures: dict[str, Path]) -> No
 def test_ui_info_page_render_and_csrf_protection(fixtures: dict[str, Path]) -> None:
     app = create_ui_app(fixtures["five_pages"])
     client = TestClient(app)
+    token = _extract_session_token(client.get("/").text)
+    auth = {"X-NullPDF-Token": token}
 
-    info = client.get("/api/info").json()
+    # GET /api/info and GET /api/page/2.png MUST require X-NullPDF-Token
+    assert client.get("/api/info").status_code == 403
+    assert client.get("/api/info", headers={"X-NullPDF-Token": "wrong"}).status_code == 403
+    assert client.get("/api/page/2.png").status_code == 403
+    assert client.get("/api/page/2.png", headers={"X-NullPDF-Token": "wrong"}).status_code == 403
+
+    info = client.get("/api/info", headers=auth).json()
     assert info["page_count"] == 5
     assert any(b["page"] == 2 for b in info["boxes"])
 
-    png = client.get("/api/page/2.png")
+    png = client.get("/api/page/2.png", headers=auth)
     assert png.status_code == 200
     assert png.headers["content-type"] == "image/png"
+    assert png.headers.get("cross-origin-resource-policy") == "same-origin"
     assert png.content[:8] == b"\x89PNG\r\n\x1a\n"
 
-    bad_page = client.get("/api/page/99.png")
+    bad_page = client.get("/api/page/99.png", headers=auth)
     assert bad_page.status_code == 404
 
     # Missing/invalid session token MUST be rejected
@@ -65,7 +81,8 @@ def test_ui_apply_and_download_verified_anonymous(fixtures: dict[str, Path], tmp
     client = TestClient(app)
 
     token = _extract_session_token(client.get("/").text)
-    info = client.get("/api/info").json()
+    auth = {"X-NullPDF-Token": token}
+    info = client.get("/api/info", headers=auth).json()
     boxes = list(info["boxes"])
     # Add a manual box (e.g. signature region)
     boxes.append(
@@ -83,7 +100,7 @@ def test_ui_apply_and_download_verified_anonymous(fixtures: dict[str, Path], tmp
 
     resp = client.post(
         "/api/apply",
-        headers={"X-NullPDF-Token": token},
+        headers=auth,
         json={"boxes": boxes, "style": "ink-saver", "attest": False},
     )
     assert resp.status_code == 200, resp.text
@@ -112,7 +129,8 @@ def test_ui_pack_toggles_rescan_and_terms(fixtures: dict[str, Path]) -> None:
     client = TestClient(app)
 
     token = _extract_session_token(client.get("/").text)
-    info = client.get("/api/info").json()
+    auth = {"X-NullPDF-Token": token}
+    info = client.get("/api/info", headers=auth).json()
     assert info["rules_applied"] == ["global_pii", "latam_ar", "cli_terms"]
     assert info["terms"] == ["DOCUMENTO DE PRUEBA"]
     packs = {p["id"]: p for p in info["available_packs"]}
@@ -125,7 +143,7 @@ def test_ui_pack_toggles_rescan_and_terms(fixtures: dict[str, Path]) -> None:
     # Re-scan keeping only latam_ar (plus active --terms)
     r_rescan = client.post(
         "/api/rescan",
-        headers={"X-NullPDF-Token": token},
+        headers=auth,
         json={"enabled_packs": ["latam_ar"]},
     )
     assert r_rescan.status_code == 200, r_rescan.text
@@ -135,3 +153,75 @@ def test_ui_pack_toggles_rescan_and_terms(fixtures: dict[str, Path]) -> None:
     assert "dni_ar" in rules_found
     assert "email" not in rules_found
     assert any(r.startswith("term:") for r in rules_found)
+
+
+def test_ui_dns_rebinding_host_rejection(fixtures: dict[str, Path]) -> None:
+    """CRITICO-3: Strict Host validation rejects DNS rebinding and wrong ports."""
+    app = create_ui_app(fixtures["pii_standard"], allowed_port=54321)
+    client = TestClient(app)
+
+    valid_root = client.get("/", headers={"Host": "127.0.0.1:54321"})
+    assert valid_root.status_code == 200
+    token = _extract_session_token(valid_root.text)
+
+    for bad_host in ("evil.com:54321", "evil.com", "127.0.0.1:9999", "localhost:54321"):
+        assert client.get("/", headers={"Host": bad_host}).status_code == 403
+        assert client.get("/api/info", headers={"Host": bad_host, "X-NullPDF-Token": token}).status_code == 403
+        assert client.get("/api/page/1.png", headers={"Host": bad_host, "X-NullPDF-Token": token}).status_code == 403
+        assert client.post(
+            "/api/apply",
+            headers={"Host": bad_host, "X-NullPDF-Token": token},
+            json={"boxes": [], "style": "black", "attest": False},
+        ).status_code == 403
+        assert client.post(
+            "/api/rescan",
+            headers={"Host": bad_host, "X-NullPDF-Token": token},
+            json={"enabled_packs": ["global_pii"]},
+        ).status_code == 403
+
+
+def test_ui_origin_and_sec_fetch_site_rejection(fixtures: dict[str, Path]) -> None:
+    """CRITICO-3: Reject cross-origin Origin and non-same-origin Sec-Fetch-Site on POST."""
+    app = create_ui_app(fixtures["pii_standard"], allowed_port=54321)
+    client = TestClient(app)
+
+    root = client.get("/", headers={"Host": "127.0.0.1:54321"})
+    token = _extract_session_token(root.text)
+    base = {"Host": "127.0.0.1:54321", "X-NullPDF-Token": token}
+
+    for ep, body in (
+        ("/api/apply", {"boxes": [], "style": "black", "attest": False}),
+        ("/api/rescan", {"enabled_packs": ["global_pii"]}),
+    ):
+        assert client.post(ep, headers={**base, "Origin": "https://evil.com"}, json=body).status_code == 403
+        assert client.post(ep, headers={**base, "Sec-Fetch-Site": "cross-site"}, json=body).status_code == 403
+        ok = client.post(
+            ep,
+            headers={
+                **base,
+                "Origin": "http://127.0.0.1:54321",
+                "Sec-Fetch-Site": "same-origin",
+            },
+            json=body,
+        )
+        assert ok.status_code == 200
+
+
+def test_ui_content_disposition_sanitization() -> None:
+    """MEDIO-1: Allowlist sanitize download filenames against header injection."""
+    safe = _sanitize_download_filename('evil"\r\nX-Injected: 1; foo.pdf')
+    assert '"' not in safe
+    assert "\r" not in safe and "\n" not in safe
+    assert ";" not in safe and ":" not in safe
+    assert safe.endswith(".pdf")
+    assert _sanitize_download_filename("...") == "redacted.pdf"
+    assert _sanitize_download_filename("report") == "report.pdf"
+
+
+def test_ui_annotation_warnings_exposed(fixtures: dict[str, Path]) -> None:
+    app = create_ui_app(fixtures["hidden_mailto"])
+    client = TestClient(app)
+    token = _extract_session_token(client.get("/").text)
+    info = client.get("/api/info", headers={"X-NullPDF-Token": token}).json()
+    assert info["annotation_warnings"]
+    assert any("mailto:" in w for w in info["annotation_warnings"])

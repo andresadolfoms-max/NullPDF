@@ -11,9 +11,17 @@ from typing import Any
 
 import pdfplumber
 import pikepdf
+from pdfminer.pdfdocument import PDFPasswordIncorrect
+from pdfplumber.utils.exceptions import PdfminerException
 
+from nullpdf import EncryptedPDFError
 from nullpdf.models import BBox, PageInfo, Plan, RedactionBox
 from nullpdf.rules_engine import CompiledRule, build_rules
+
+_ENCRYPTED_MSG = (
+    "El PDF está protegido con contraseña de apertura y no puede procesarse "
+    "sin desbloquearlo previamente."
+)
 
 Orientation = str  # "h_ltr" | "h_rtl" | "v_ttb" | "v_btt"
 
@@ -438,12 +446,21 @@ def _extract_strings_from_obj(obj: Any, _seen: set[tuple[int, int]] | None = Non
 def _scan_annotations_and_metadata(
     pdf_path: Path,
     rules: list[CompiledRule],
-) -> tuple[list[RedactionBox], list[str]]:
-    """Inspect /Annots (e.g. hidden mailto: links) and docinfo/XMP metadata for PII."""
+) -> tuple[list[RedactionBox], list[str], list[str]]:
+    """Inspect /Annots (e.g. hidden mailto: links) and docinfo/XMP/OCProperties for PII and warnings."""
     annot_boxes: list[RedactionBox] = []
     meta_findings: list[str] = []
+    annot_warnings: list[str] = []
 
-    with pikepdf.open(pdf_path) as pdf:
+    try:
+        pk_ctx = pikepdf.open(pdf_path)
+    except pikepdf.PasswordError as exc:
+        raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+
+    with pk_ctx as pdf:
+        if "/OCProperties" in pdf.Root:
+            meta_findings.append("root:/OCProperties")
+
         for page_num, page in enumerate(pdf.pages, start=1):
             annots = page.get("/Annots")
             if not annots:
@@ -469,6 +486,18 @@ def _scan_annotations_and_metadata(
 
                 strings = _extract_strings_from_obj(annot)
                 combined = " | ".join(s for s in strings if s)
+
+                subtype = str(annot.get("/Subtype", "/Annot")).lstrip("/")
+                action = annot.get("/A")
+                if isinstance(action, pikepdf.Dictionary) and "/URI" in action:
+                    detail = str(action["/URI"])
+                else:
+                    detail = combined[:80]
+                if detail:
+                    annot_warnings.append(f"page:{page_num}:{subtype}:{detail[:90]}")
+                else:
+                    annot_warnings.append(f"page:{page_num}:{subtype}")
+
                 if not combined:
                     continue
                 for rule in rules:
@@ -511,7 +540,7 @@ def _scan_annotations_and_metadata(
                     ):
                         meta_findings.append(f"xmp:{rule.rule_id}")
 
-    return _dedupe_boxes(annot_boxes), sorted(set(meta_findings))
+    return _dedupe_boxes(annot_boxes), sorted(set(meta_findings)), sorted(set(annot_warnings))
 
 
 def _load_explicit_plugin(plugin_path: Path) -> Any:
@@ -732,7 +761,11 @@ def _extract_pua_maps_by_page(
     pdf_path: Path,
 ) -> list[tuple[dict[tuple[str, str], str], dict[str, str]]]:
     maps: list[tuple[dict[tuple[str, str], str], dict[str, str]]] = []
-    with pikepdf.open(pdf_path) as pk_pdf:
+    try:
+        pk_ctx = pikepdf.open(pdf_path)
+    except pikepdf.PasswordError as exc:
+        raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+    with pk_ctx as pk_pdf:
         for pk_page in pk_pdf.pages:
             maps.append(_build_page_actualtext_pua_map(pk_page))
     return maps
@@ -767,7 +800,14 @@ def scan_pdf(
     all_boxes: list[RedactionBox] = []
     pua_maps = _extract_pua_maps_by_page(pdf_path)
 
-    with pdfplumber.open(pdf_path) as pdf:
+    try:
+        pdf_ctx = pdfplumber.open(pdf_path)
+    except (PDFPasswordIncorrect, PdfminerException) as exc:
+        if isinstance(exc, PDFPasswordIncorrect) or "password" in str(exc).lower():
+            raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+        raise
+
+    with pdf_ctx as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
             # Intersect CropBox with MediaBox in visual top-left space so coords match pypdfium2
             mb = getattr(page, "mediabox", page.bbox) or page.bbox
@@ -829,7 +869,7 @@ def scan_pdf(
                             )
                         )
 
-    annot_boxes, meta_findings = _scan_annotations_and_metadata(pdf_path, rules)
+    annot_boxes, meta_findings, annot_warnings = _scan_annotations_and_metadata(pdf_path, rules)
     all_boxes.extend(annot_boxes)
     all_boxes = _dedupe_boxes(all_boxes)
 
@@ -840,6 +880,7 @@ def scan_pdf(
         rules_applied=applied_names,
         boxes=all_boxes,
         metadata_findings=meta_findings,
+        annotation_warnings=annot_warnings,
     )
 
 
@@ -847,7 +888,13 @@ def extract_all_oriented_text(pdf_path: Path) -> list[tuple[int, str]]:
     """Extract orientation-aware reconstructed text per page (handles 0/90/180/270 deg + ActualText PUA)."""
     out: list[tuple[int, str]] = []
     pua_maps = _extract_pua_maps_by_page(Path(pdf_path))
-    with pdfplumber.open(pdf_path) as pdf:
+    try:
+        pdf_ctx = pdfplumber.open(pdf_path)
+    except (PDFPasswordIncorrect, PdfminerException) as exc:
+        if isinstance(exc, PDFPasswordIncorrect) or "password" in str(exc).lower():
+            raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+        raise
+    with pdf_ctx as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
             by_font, global_map = pua_maps[page_num - 1] if page_num - 1 < len(pua_maps) else ({}, {})
             normalized_chars = _normalize_pua_chars(page.chars, by_font, global_map)

@@ -218,3 +218,264 @@ def test_verifier_detects_unredacted_secret(fixtures: dict[str, Path]) -> None:
         leak.layer in ("layer2_structure", "layer3_raw_streams")
         for leak in report_meta.leaks
     )
+
+
+def _qdf_bytes(pdf_path: Path, tmp_path: Path) -> bytes:
+    qdf_path = tmp_path / f"{pdf_path.stem}.qdf.pdf"
+    with pikepdf.open(pdf_path) as pk:
+        pk.save(
+            qdf_path,
+            stream_decode_level=pikepdf.StreamDecodeLevel.all,
+            qdf=True,
+            compress_streams=False,
+        )
+    return qdf_path.read_bytes()
+
+
+def test_hidden_ocg_layer_destroyed_and_stays_invisible(tmp_path: Path) -> None:
+    """CRITICO-1: Hidden OFF OCG layer on a non-PII page must be flattened invisible and purged."""
+    import io
+
+    import pypdfium2 as pdfium
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+
+    from nullpdf.redactor import apply_redactions
+    from nullpdf.verifier import verify_pdf
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=letter)
+    c.setFont("Helvetica", 12)
+    c.drawString(72, 700, f"Pagina 1 correo: {SYNTHETIC_EMAIL}")
+    c.showPage()
+    c.drawString(72, 700, "Pagina 2 texto publico")
+    c.showPage()
+    c.save()
+
+    src = tmp_path / "ocg_trap.pdf"
+    with pikepdf.open(io.BytesIO(buf.getvalue())) as pk:
+        ocg = pk.make_indirect(
+            pikepdf.Dictionary(Type=pikepdf.Name("/OCG"), Name="SECRETO_CAPA_OCG")
+        )
+        pk.Root["/OCProperties"] = pikepdf.Dictionary(
+            OCGs=pikepdf.Array([ocg]),
+            D=pikepdf.Dictionary(
+                Name="Default", OFF=pikepdf.Array([ocg]), ON=pikepdf.Array([])
+            ),
+        )
+        if "/Resources" not in pk.pages[1]:
+            pk.pages[1]["/Resources"] = pikepdf.Dictionary()
+        pk.pages[1]["/Resources"]["/Properties"] = pikepdf.Dictionary(OC1=ocg)
+        old_c = pk.pages[1]["/Contents"].read_bytes()
+        extra_oc = b"\n/OC /OC1 BDC BT /F1 12 Tf 72 600 Td (SECRETO_CAPA_TEXTO_P2) Tj ET EMC\n"
+        pk.pages[1]["/Contents"] = pk.make_stream(old_c + extra_oc)
+        pk.save(src)
+
+    # Verify catches /OCProperties and /OCG in the original trap PDF
+    orig_report = verify_pdf(src, terms=["SECRETO_CAPA_OCG"])
+    assert orig_report.passed is False
+    assert any(lk.layer == "layer2_structure" for lk in orig_report.leaks)
+
+    dst = tmp_path / "ocg_out.pdf"
+    res = apply_redactions(src, dst)
+    assert res.verification.passed is True
+    assert 2 in res.redacted_pages, "Page 2 with OCG must be forced-rasterized"
+
+    with pikepdf.open(dst) as pk:
+        assert "/OCProperties" not in pk.Root
+        for obj in pk.objects:
+            if isinstance(obj, pikepdf.Dictionary):
+                assert obj.get("/Type") not in (pikepdf.Name("/OCG"), pikepdf.Name("/OCMD"))
+
+    qdf = _qdf_bytes(dst, tmp_path)
+    raw = dst.read_bytes()
+    for secret in (b"SECRETO_CAPA_OCG", b"SECRETO_CAPA_TEXTO_P2"):
+        assert secret not in raw
+        assert secret not in qdf
+
+    # Hidden OFF layer text MUST remain invisible (0 dark pixels in hidden-layer zone)
+    doc = pdfium.PdfDocument(str(dst))
+    try:
+        img = doc[1].render(scale=2.0).to_pil().convert("L")
+        crop = img.crop((140, 355, 520, 395))
+        dark_px = sum(1 for v in crop.get_flattened_data() if v < 128)
+        assert dark_px == 0, f"Hidden OCG layer leaked visually: {dark_px} dark pixels"
+    finally:
+        doc.close()
+
+
+def test_preserved_page_annotations_stripped_by_default_and_keep_links_optin(
+    tmp_path: Path,
+) -> None:
+    """CRITICO-2: Sticky notes & /URI tokens on preserved pages purged by default; --keep-links is opt-in."""
+    import io
+
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+
+    from nullpdf.detectors import scan_pdf
+    from nullpdf.redactor import apply_redactions
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=letter)
+    c.setFont("Helvetica", 12)
+    c.drawString(72, 700, f"Pagina 1 privada: {SYNTHETIC_EMAIL}")
+    c.showPage()
+    c.drawString(72, 700, "Pagina 2 publica sin PII")
+    c.linkURL("https://portal.invalid/doc?token=SECRETO_URL_999", (70, 690, 260, 715), relative=0)
+    c.linkURL("mailto:oculto@portal.invalid", (70, 640, 220, 665), relative=0)
+    c.showPage()
+    c.save()
+
+    src = tmp_path / "annots_p2.pdf"
+    with pikepdf.open(io.BytesIO(buf.getvalue())) as pk:
+        note = pk.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name("/Annot"),
+                Subtype=pikepdf.Name("/Text"),
+                Rect=pikepdf.Array([50, 500, 70, 520]),
+                Contents="SECRETO_NOTA_P2",
+                T="AutorNotaP2",
+            )
+        )
+        pk.pages[1]["/Annots"].append(note)
+        pk.save(src)
+
+    plan = scan_pdf(src)
+    assert plan.annotation_warnings, "scan_pdf must emit annotation_warnings"
+    assert any("SECRETO_URL_999" in w or "SECRETO_NOTA_P2" in w for w in plan.annotation_warnings)
+
+    # Case A: src contains mailto: PII on page 2 -> page 2 is redacted and ALL annots purged
+    dst_default = tmp_path / "annots_default.pdf"
+    res_def = apply_redactions(src, dst_default)
+    assert res_def.verification.passed is True
+    assert 2 in res_def.redacted_pages
+    with pikepdf.open(dst_default) as pk:
+        assert "/Annots" not in pk.pages[1]
+    qdf_def = _qdf_bytes(dst_default, tmp_path)
+    for needle in (b"SECRETO_NOTA_P2", b"SECRETO_URL_999", b"oculto@portal.invalid"):
+        assert needle not in qdf_def
+        assert needle not in dst_default.read_bytes()
+
+    # Prepare safe_src: sticky note + /URI token on page 2, NO mailto: PII
+    safe_src = tmp_path / "annots_safe_link.pdf"
+    with pikepdf.open(src) as pk:
+        safe_annots = pikepdf.Array(
+            [a for a in pk.pages[1]["/Annots"] if "mailto:" not in str(a.get("/A", ""))]
+        )
+        pk.pages[1]["/Annots"] = safe_annots
+        pk.save(safe_src)
+
+    # Case B: Default on preserved page 2 -> stays vectorial, BOTH note & /URI token purged!
+    dst_safe_def = tmp_path / "annots_safe_default.pdf"
+    res_safe_def = apply_redactions(safe_src, dst_safe_def)
+    assert res_safe_def.verification.passed is True
+    assert 2 in res_safe_def.preserved_pages
+    with pikepdf.open(dst_safe_def) as pk:
+        assert "/Annots" not in pk.pages[1]
+    qdf_safe_def = _qdf_bytes(dst_safe_def, tmp_path)
+    for needle in (b"SECRETO_NOTA_P2", b"SECRETO_URL_999"):
+        assert needle not in qdf_safe_def
+        assert needle not in dst_safe_def.read_bytes()
+
+    # Case C: Opt-in keep_links=True -> sticky note still purged, /Link preserved
+    dst_links = tmp_path / "annots_keep_links.pdf"
+    res_links = apply_redactions(safe_src, dst_links, keep_links=True)
+    assert 2 in res_links.preserved_pages
+    with pikepdf.open(dst_links) as pk:
+        assert "/Annots" in pk.pages[1]
+        assert len(pk.pages[1]["/Annots"]) == 1
+        assert pk.pages[1]["/Annots"][0].get("/Subtype") == pikepdf.Name("/Link")
+    assert b"SECRETO_NOTA_P2" not in _qdf_bytes(dst_links, tmp_path)
+
+
+def test_user_password_pdf_clean_error_no_traceback(tmp_path: Path) -> None:
+    """MEDIO-2: User-password-protected PDF must fail cleanly with EncryptedPDFError and no traceback."""
+    import io
+
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+    from typer.testing import CliRunner
+
+    from nullpdf import EncryptedPDFError
+    from nullpdf.cli import app
+    from nullpdf.detectors import scan_pdf
+    from nullpdf.redactor import apply_redactions
+    from nullpdf.verifier import verify_pdf
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=letter)
+    c.drawString(72, 700, f"Protegido: {SYNTHETIC_EMAIL}")
+    c.save()
+
+    enc_pdf = tmp_path / "encrypted_user.pdf"
+    with pikepdf.open(io.BytesIO(buf.getvalue())) as pk:
+        pk.save(enc_pdf, encryption=pikepdf.Encryption(owner="own2026", user="usr123", R=6))
+
+    with pytest.raises(EncryptedPDFError):
+        scan_pdf(enc_pdf)
+    with pytest.raises(EncryptedPDFError):
+        apply_redactions(enc_pdf, tmp_path / "should_not_exist.pdf")
+    with pytest.raises(EncryptedPDFError):
+        verify_pdf(enc_pdf, terms=[SYNTHETIC_EMAIL])
+
+    runner = CliRunner()
+    for args in (
+        ["scan", str(enc_pdf)],
+        ["apply", str(enc_pdf), "-o", str(tmp_path / "out_enc.pdf")],
+        ["verify", str(enc_pdf), "--terms", SYNTHETIC_EMAIL],
+    ):
+        r = runner.invoke(app, args)
+        assert r.exit_code == 1
+        assert "Traceback" not in r.output
+        assert "contraseña" in r.output.lower()
+
+
+def test_rasterize_all_and_paranoid_mode(fixtures: dict[str, Path], tmp_path: Path) -> None:
+    """P2: --rasterize-all removes shared /ToUnicode fonts; --paranoid adds width jitter and normalizes /Link."""
+    from nullpdf.detectors import scan_pdf
+    from nullpdf.redactor import _normalize_and_jitter_boxes, apply_redactions
+
+    # 1. rasterize_all on 5-page PDF: zero preserved pages, zero text layer, zero /Font objects
+    dst_all = tmp_path / "five_all_raster.pdf"
+    res_all = apply_redactions(fixtures["five_pages"], dst_all, rasterize_all=True)
+    assert res_all.verification.passed is True
+    assert res_all.preserved_pages == []
+    assert res_all.redacted_pages == [1, 2, 3, 4, 5]
+    with pdfplumber.open(dst_all) as pdf:
+        for pg in pdf.pages:
+            assert (pg.extract_text() or "").strip() == ""
+    with pikepdf.open(dst_all) as pk:
+        for pg in pk.pages:
+            assert "/Font" not in pg.get("/Resources", {})
+
+    # 2. paranoid mode: implies rasterize_all, normalizes overlapping /Link height, adds width jitter (+2..12pt)
+    dst_par = tmp_path / "five_paranoid.pdf"
+    res_par = apply_redactions(fixtures["five_pages"], dst_par, paranoid=True)
+    assert res_par.verification.passed is True
+    assert res_par.preserved_pages == []
+    assert res_par.redacted_pages == [1, 2, 3, 4, 5]
+
+    from nullpdf.models import RedactionBox
+
+    text_box = RedactionBox(page=1, bbox=(70.0, 100.0, 220.0, 112.0), rule="email", source="text")
+    link_box = RedactionBox(page=1, bbox=(70.0, 96.0, 220.0, 118.0), rule="email", source="annotation")
+
+    widths = set()
+    for _ in range(10):
+        adj = _normalize_and_jitter_boxes([text_box, link_box], page_w=612.0, page_h=792.0, paranoid=True)
+        # Jitter adds [2.0, 12.0] pt to x1
+        assert 222.0 <= adj[0].bbox[2] <= 232.0
+        assert 222.0 <= adj[1].bbox[2] <= 232.0
+        # Overlapping annotation height MUST be normalized to text height
+        assert adj[1].bbox[1] == text_box.bbox[1]
+        assert adj[1].bbox[3] == text_box.bbox[3]
+        widths.add(round(adj[0].bbox[2], 4))
+    assert len(widths) >= 5, "Paranoid width jitter must be randomized"
+
+    # Also verify scan_pdf on hidden_mailto emits warning and paranoid apply succeeds cleanly
+    plan_hm = scan_pdf(fixtures["hidden_mailto"])
+    assert any("mailto:" in w for w in plan_hm.annotation_warnings)
+    dst_hm = tmp_path / "hm_paranoid.pdf"
+    res_hm = apply_redactions(fixtures["hidden_mailto"], dst_hm, paranoid=True)
+    assert res_hm.verification.passed is True

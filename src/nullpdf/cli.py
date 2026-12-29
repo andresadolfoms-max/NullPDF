@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
 
-from nullpdf import __version__
+from nullpdf import EncryptedPDFError, __version__
 from nullpdf.detectors import scan_pdf
 from nullpdf.models import Plan, RedactionStyle
 from nullpdf.redactor import apply_redactions
@@ -70,14 +70,18 @@ def scan(
     ] = None,
 ) -> None:
     """Escanea un PDF y exporta un plan JSON editable con coordenadas exactas."""
-    plan = scan_pdf(
-        input_pdf,
-        rule_specs=rules,
-        terms=terms,
-        regexes=regex,
-        include_defaults=not no_default_rules,
-        plugin_path=plugin,
-    )
+    try:
+        plan = scan_pdf(
+            input_pdf,
+            rule_specs=rules,
+            terms=terms,
+            regexes=regex,
+            include_defaults=not no_default_rules,
+            plugin_path=plugin,
+        )
+    except EncryptedPDFError as exc:
+        console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
+        raise typer.Exit(code=1)
 
     out_path = output or Path(f"{input_pdf.stem}.plan.json")
     out_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
@@ -92,6 +96,13 @@ def scan(
         bbox_str = ", ".join(f"{v:.1f}" for v in box.bbox)
         table.add_row(str(box.page), box.rule, box.source, box.text, f"({bbox_str})")
     console.print(table)
+    if plan.annotation_warnings:
+        console.print(
+            f"[yellow]Advertencia:[/yellow] {len(plan.annotation_warnings)} anotación(es)/enlace(s) "
+            "detectados (se purgarán por defecto salvo --keep-links):"
+        )
+        for warn in plan.annotation_warnings:
+            console.print(f"  - {rich_escape(warn)}")
     console.print(
         f"[green]Plan guardado en:[/green] {out_path} "
         f"({len(plan.boxes)} cajas, {len(plan.metadata_findings)} hallazgos en metadatos)"
@@ -150,6 +161,18 @@ def apply(
         Optional[Path],
         typer.Option("--plugin", help="Ruta explicita a un plugin detector Python (desactivado por defecto)."),
     ] = None,
+    keep_links: Annotated[
+        bool,
+        typer.Option("--keep-links", help="Conservar enlaces /Link seguros en paginas no censuradas."),
+    ] = False,
+    rasterize_all: Annotated[
+        bool,
+        typer.Option("--rasterize-all", help="Rasterizar todas las paginas (elimina subsets /ToUnicode compartidos)."),
+    ] = False,
+    paranoid: Annotated[
+        bool,
+        typer.Option("--paranoid", help="Activa --rasterize-all + jitter aleatorio de ancho y normalizacion de /Link."),
+    ] = False,
 ) -> None:
     """Aplica censura destructiva selectiva, purga estructural y verificacion forense."""
     if input_pdf.resolve() == output.resolve():
@@ -160,22 +183,29 @@ def apply(
     if plan_file is not None:
         loaded_plan = Plan.model_validate_json(plan_file.read_text(encoding="utf-8"))
 
-    result = apply_redactions(
-        input_pdf,
-        output,
-        plan=loaded_plan,
-        rule_specs=rules,
-        terms=terms,
-        regexes=regex,
-        include_defaults=not no_default_rules,
-        plugin_path=plugin,
-        style=style,
-        dpi=dpi,
-        padding_pt=padding,
-        attest=attest,
-        receipt_path=receipt,
-        sign_key_path=sign_key,
-    )
+    try:
+        result = apply_redactions(
+            input_pdf,
+            output,
+            plan=loaded_plan,
+            rule_specs=rules,
+            terms=terms,
+            regexes=regex,
+            include_defaults=not no_default_rules,
+            plugin_path=plugin,
+            style=style,
+            dpi=dpi,
+            padding_pt=padding,
+            attest=attest,
+            receipt_path=receipt,
+            sign_key_path=sign_key,
+            keep_links=keep_links,
+            rasterize_all=rasterize_all,
+            paranoid=paranoid,
+        )
+    except EncryptedPDFError as exc:
+        console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
+        raise typer.Exit(code=1)
 
     console.print(
         f"[bold]Salida:[/bold] {result.output_path} | "
@@ -232,15 +262,19 @@ def verify(
     if plan_file is not None:
         loaded_plan = Plan.model_validate_json(plan_file.read_text(encoding="utf-8"))
 
-    report = verify_pdf(
-        pdf_path,
-        terms=terms,
-        regexes=regex,
-        plan=loaded_plan,
-        rule_specs=rules,
-        receipt_path=receipt,
-        pubkey_path=pubkey,
-    )
+    try:
+        report = verify_pdf(
+            pdf_path,
+            terms=terms,
+            regexes=regex,
+            plan=loaded_plan,
+            rule_specs=rules,
+            receipt_path=receipt,
+            pubkey_path=pubkey,
+        )
+    except EncryptedPDFError as exc:
+        console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
+        raise typer.Exit(code=1)
 
     if report.receipt_checked:
         hash_status = "[green]VALIDO[/green]" if report.receipt_hash_valid else "[red]INVALIDO[/red]"
@@ -297,20 +331,41 @@ def ui(
         bool,
         typer.Option("--no-browser", help="No abrir automaticamente el navegador local."),
     ] = False,
+    keep_links: Annotated[
+        bool,
+        typer.Option("--keep-links", help="Conservar enlaces /Link seguros en paginas no censuradas."),
+    ] = False,
+    rasterize_all: Annotated[
+        bool,
+        typer.Option("--rasterize-all", help="Rasterizar todas las paginas por defecto."),
+    ] = False,
+    paranoid: Annotated[
+        bool,
+        typer.Option("--paranoid", help="Activar modo paranoico por defecto."),
+    ] = False,
 ) -> None:
     """Abre el selector visual local (127.0.0.1) para revisar cajas y dibujar censuras manuales."""
     if output is not None and input_pdf.resolve() == output.resolve():
         console.print("[red]Error:[/red] No se permite modificar el PDF original in-place.")
         raise typer.Exit(code=1)
 
-    run_ui_server(
-        input_pdf,
-        output_pdf=output,
-        rule_specs=rules,
-        terms=terms,
-        regexes=regex,
-        include_defaults=not no_default_rules,
-        plugin_path=plugin,
-        port=port,
-        open_browser=not no_browser,
-    )
+    try:
+        run_ui_server(
+            input_pdf,
+            output_pdf=output,
+            rule_specs=rules,
+            terms=terms,
+            regexes=regex,
+            include_defaults=not no_default_rules,
+            plugin_path=plugin,
+            port=port,
+            open_browser=not no_browser,
+            keep_links=keep_links,
+            rasterize_all=rasterize_all,
+            paranoid=paranoid,
+        )
+    except EncryptedPDFError as exc:
+        console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
+        raise typer.Exit(code=1)
+    except KeyboardInterrupt:
+        console.print("\n[dim]Servidor UI cerrado correctamente.[/dim]")

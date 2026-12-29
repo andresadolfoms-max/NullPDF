@@ -17,10 +17,18 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from pdfminer.pdfdocument import PDFPasswordIncorrect
+from pdfplumber.utils.exceptions import PdfminerException
 
+from nullpdf import EncryptedPDFError
 from nullpdf.detectors import extract_all_oriented_text
 from nullpdf.models import LeakFinding, Plan, Receipt, ReceiptSignature, VerificationReport
 from nullpdf.rules_engine import CompiledRule, build_rules
+
+_ENCRYPTED_MSG = (
+    "El PDF está protegido con contraseña de apertura y no puede procesarse "
+    "sin desbloquearlo previamente."
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -222,8 +230,21 @@ def verify_pdf(
             LeakFinding(layer=layer, term=term, location=location, detail=detail)  # type: ignore[arg-type]
         )
 
+    # Early password check via pikepdf (raises EncryptedPDFError cleanly)
+    try:
+        with pikepdf.open(pdf_path):
+            pass
+    except pikepdf.PasswordError as exc:
+        raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+
     # ── Layer 1: Logical text (pdfplumber + orientation-aware reconstruction) ──
-    with pdfplumber.open(pdf_path) as pdf:
+    try:
+        pdf_ctx = pdfplumber.open(pdf_path)
+    except (PDFPasswordIncorrect, PdfminerException) as exc:
+        if isinstance(exc, PDFPasswordIncorrect) or "password" in str(exc).lower():
+            raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+        raise
+    with pdf_ctx as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
             text = page.extract_text() or ""
             low = text.lower()
@@ -260,8 +281,12 @@ def verify_pdf(
         for rid, mtxt in _check_rules_in_text(oriented_text, extra_rules):
             _add_leak("layer1_text", mtxt, f"page:{page_num}:oriented:{rid}", "Rule matched oriented text")
 
-    # ── Layer 2: PDF structure (docinfo, XMP, /Annots, /Outlines, /AcroForm, /Names) ──
-    with pikepdf.open(pdf_path) as pdf:
+    # ── Layer 2: PDF structure (docinfo, XMP, /Annots, /Outlines, /AcroForm, /Names, /OCProperties) ──
+    try:
+        pk_ctx = pikepdf.open(pdf_path)
+    except pikepdf.PasswordError as exc:
+        raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+    with pk_ctx as pdf:
         struct_items: list[tuple[str, str]] = []
         for k, v in pdf.docinfo.items():
             struct_items.append((f"docinfo{k}", str(v)))
@@ -273,9 +298,40 @@ def verify_pdf(
             if "/Annots" in page:
                 struct_items.extend(_collect_structure_strings(page["/Annots"], f"page:{page_num}/Annots"))
 
-        for root_key in ("/Outlines", "/AcroForm", "/Names", "/StructTreeRoot", "/OpenAction", "/AA", "/AF"):
+        for root_key in (
+            "/Outlines",
+            "/AcroForm",
+            "/Names",
+            "/StructTreeRoot",
+            "/OpenAction",
+            "/AA",
+            "/AF",
+            "/OCProperties",
+        ):
             if root_key in pdf.Root:
                 struct_items.extend(_collect_structure_strings(pdf.Root[root_key], f"root{root_key}"))
+
+        if "/OCProperties" in pdf.Root:
+            _add_leak(
+                "layer2_structure",
+                "/OCProperties",
+                "root/OCProperties",
+                "Optional content properties (/OCProperties) present in PDF",
+            )
+
+        for obj in pdf.objects:
+            if isinstance(obj, pikepdf.Dictionary) and obj.get("/Type") in (
+                pikepdf.Name("/OCG"),
+                pikepdf.Name("/OCMD"),
+            ):
+                obj_loc = f"obj:{obj.objgen[0]}:{obj.objgen[1]}"
+                struct_items.extend(_collect_structure_strings(obj, obj_loc))
+                _add_leak(
+                    "layer2_structure",
+                    str(obj.get("/Name", "/OCG")),
+                    obj_loc,
+                    "Optional content layer (/OCG or /OCMD) survived in PDF",
+                )
 
         for loc, val in struct_items:
             val_low = val.lower()

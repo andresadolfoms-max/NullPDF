@@ -9,6 +9,10 @@ __version__ = "1.0.0"
 __app_name__ = "NullPDF"
 
 
+class EncryptedPDFError(RuntimeError):
+    """Raised when a PDF requires a user password to open."""
+
+
 def get_resource_path(relative_path: str) -> Path:
     """Resolve bundled resource paths for source, wheel, and PyInstaller builds."""
     # 1. PyInstaller frozen bundle

@@ -43,6 +43,7 @@ class Plan(BaseModel):
     rules_applied: list[str] = Field(default_factory=list)
     boxes: list[RedactionBox] = Field(default_factory=list)
     metadata_findings: list[str] = Field(default_factory=list)
+    annotation_warnings: list[str] = Field(default_factory=list)
 
 
 class LeakFinding(BaseModel):

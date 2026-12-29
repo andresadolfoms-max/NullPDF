@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Iterable
 from xml.sax.saxutils import escape, quoteattr
 
@@ -26,6 +27,7 @@ _CATALOG_KEYS_TO_REMOVE = (
     "/Threads",
     "/URI",
     "/SpiderInfo",
+    "/OCProperties",
 )
 
 _PAGE_KEYS_TO_REMOVE_PRESERVED = (
@@ -50,12 +52,81 @@ def sanitize_pdf_metadata(pdf: pikepdf.Pdf) -> None:
         del pdf.trailer["/Info"]
 
 
+def _stream_bytes(obj: object) -> bytes:
+    if isinstance(obj, pikepdf.Stream):
+        try:
+            return obj.read_bytes()
+        except Exception:
+            try:
+                return obj.read_raw_bytes()
+            except Exception:
+                return b""
+    if isinstance(obj, pikepdf.Array):
+        return b"\n".join(_stream_bytes(item) for item in obj)
+    return b""
+
+
+def page_has_ocg(page: pikepdf.Page, src_pdf: pikepdf.Pdf) -> bool:
+    """Return True if a page references any Optional Content Group (/OCG, /OCMD, or /OC)."""
+    visited: set[tuple[int, int]] = set()
+
+    def _check_resources(resources: object) -> bool:
+        if not isinstance(resources, pikepdf.Dictionary):
+            return False
+        og = resources.objgen
+        if og != (0, 0):
+            if og in visited:
+                return False
+            visited.add(og)
+
+        props = resources.get("/Properties")
+        if isinstance(props, pikepdf.Dictionary):
+            for val in props.values():
+                if isinstance(val, pikepdf.Dictionary) and val.get("/Type") in (
+                    pikepdf.Name("/OCG"),
+                    pikepdf.Name("/OCMD"),
+                ):
+                    return True
+
+        xobjects = resources.get("/XObject")
+        if isinstance(xobjects, pikepdf.Dictionary):
+            for xobj in xobjects.values():
+                if not isinstance(xobj, pikepdf.Stream):
+                    continue
+                xog = xobj.objgen
+                if xog != (0, 0):
+                    if xog in visited:
+                        continue
+                    visited.add(xog)
+                if "/OC" in xobj:
+                    return True
+                if xobj.get("/Subtype") == pikepdf.Name("/Form"):
+                    nested_res = xobj.get("/Resources")
+                    if nested_res is not None and _check_resources(nested_res):
+                        return True
+                    form_bytes = _stream_bytes(xobj)
+                    if re.search(rb"/OC[\s/]", form_bytes):
+                        return True
+        return False
+
+    if _check_resources(page.get("/Resources")):
+        return True
+
+    raw = _stream_bytes(page.get("/Contents"))
+    if raw and re.search(rb"/OC[\s/]", raw):
+        return True
+
+    return False
+
+
 def sanitize_preserved_page(
     page: pikepdf.Page,
-    strip_all_annots: bool = False,
+    *,
+    strip_all_annots: bool = True,
+    keep_links: bool = False,
     forbidden_terms: Iterable[str] = (),
 ) -> None:
-    """Clean metadata/action keys from a non-redacted page copied vectorially."""
+    """Clean metadata/action keys and annotations from a non-redacted page copied vectorially."""
     for key in _PAGE_KEYS_TO_REMOVE_PRESERVED:
         if key in page:
             del page[key]
@@ -63,19 +134,28 @@ def sanitize_preserved_page(
     if "/Annots" not in page:
         return
 
-    if strip_all_annots:
+    if strip_all_annots and not keep_links:
         del page["/Annots"]
         return
 
     lowered = [t.lower() for t in forbidden_terms if t and len(t) >= 3]
-    if not lowered:
-        return
 
     kept = pikepdf.Array()
     removed_any = False
     for annot in page["/Annots"]:
+        if not isinstance(annot, pikepdf.Dictionary):
+            removed_any = True
+            continue
         blob = _annot_text_blob(annot).lower()
-        if any(term in blob for term in lowered):
+        if keep_links:
+            # Opt-in --keep-links: keep ONLY safe /Link annotations (no mailto:, no forbidden terms)
+            if annot.get("/Subtype") != pikepdf.Name("/Link"):
+                removed_any = True
+                continue
+            if "mailto:" in blob:
+                removed_any = True
+                continue
+        if lowered and any(term in blob for term in lowered):
             removed_any = True
             continue
         kept.append(annot)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import secrets
 import tempfile
 import zlib
 from dataclasses import dataclass
@@ -14,16 +15,22 @@ import pikepdf
 import pypdfium2 as pdfium
 from PIL import Image, ImageDraw, ImageFont
 
-from nullpdf import __app_name__, __version__
+from nullpdf import EncryptedPDFError, __app_name__, __version__
 from nullpdf.detectors import scan_pdf
 from nullpdf.models import Plan, Receipt, RedactionBox, RedactionStyle, VerificationReport
 from nullpdf.sanitizer import (
     inject_attestation_xmp,
+    page_has_ocg,
     sanitize_pdf_metadata,
     sanitize_preserved_page,
     save_clean_pdf,
 )
 from nullpdf.verifier import sha256_file, sign_receipt, verify_pdf
+
+_ENCRYPTED_MSG = (
+    "El PDF está protegido con contraseña de apertura y no puede procesarse "
+    "sin desbloquearlo previamente."
+)
 
 _CANDIDATE_FONTS = (
     # Windows
@@ -157,6 +164,40 @@ def _append_raster_page(
     out_pdf.pages.append(pikepdf.Page(out_pdf.make_indirect(page_dict)))
 
 
+def _normalize_and_jitter_boxes(
+    boxes: list[RedactionBox],
+    *,
+    page_w: float,
+    page_h: float,
+    paranoid: bool,
+) -> list[RedactionBox]:
+    """In paranoid mode, normalize /Link annotation height to text height and jitter box widths."""
+    if not paranoid:
+        return boxes
+
+    rng = secrets.SystemRandom()
+    text_boxes = [b for b in boxes if b.source != "annotation"]
+    adjusted: list[RedactionBox] = []
+
+    for box in boxes:
+        bx0, by0, bx1, by1 = box.bbox
+        if box.source == "annotation" and text_boxes:
+            overlapping = [
+                tb
+                for tb in text_boxes
+                if min(bx1, tb.bbox[2]) > max(bx0, tb.bbox[0])
+                and min(by1, tb.bbox[3]) > max(by0, tb.bbox[1])
+            ]
+            if overlapping:
+                by0 = min(tb.bbox[1] for tb in overlapping)
+                by1 = max(tb.bbox[3] for tb in overlapping)
+        jitter = rng.uniform(2.0, 12.0)
+        bx1 = min(page_w, bx1 + jitter)
+        adjusted.append(box.model_copy(update={"bbox": (bx0, by0, bx1, by1)}))
+
+    return adjusted
+
+
 def render_page_image(
     pdf_path: Path,
     page_num: int,
@@ -164,7 +205,18 @@ def render_page_image(
     dpi: int = 150,
 ) -> tuple[Image.Image, float, float]:
     """Render a 1-indexed PDF page upright via pypdfium2 and return (image, width_pt, height_pt)."""
-    pdfium_doc = pdfium.PdfDocument(str(pdf_path))
+    try:
+        with pikepdf.open(pdf_path):
+            pass
+    except pikepdf.PasswordError as exc:
+        raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+
+    try:
+        pdfium_doc = pdfium.PdfDocument(str(pdf_path))
+    except pdfium.PdfiumError as exc:
+        if "password" in str(exc).lower():
+            raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+        raise
     try:
         idx = page_num - 1
         if idx < 0 or idx >= len(pdfium_doc):
@@ -196,6 +248,9 @@ def apply_redactions(
     attest: bool = False,
     receipt_path: Path | None = None,
     sign_key_path: Path | None = None,
+    keep_links: bool = False,
+    rasterize_all: bool = False,
+    paranoid: bool = False,
 ) -> ApplyResult:
     """Apply destructive hybrid selective redaction, sanitize structure, and verify output."""
     src_path = Path(src_path)
@@ -210,6 +265,7 @@ def apply_redactions(
     if padding_pt < 0:
         raise ValueError(f"Padding must be non-negative, got {padding_pt}")
 
+    effective_rasterize_all = rasterize_all or paranoid
     input_sha = sha256_file(src_path)
 
     active_plan = plan
@@ -230,27 +286,41 @@ def apply_redactions(
 
     redacted_pages: list[int] = []
     preserved_pages: list[int] = []
-    page_dims_map = {p.page: (p.width, p.height) for p in active_plan.pages}
     forbidden_terms_for_annots = list(terms or []) + [b.text for b in enabled_boxes if b.text]
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     out_pdf = pikepdf.Pdf.new()
-    src_pdf = pikepdf.open(src_path)
-    pdfium_doc = pdfium.PdfDocument(str(src_path))
+    try:
+        src_pdf = pikepdf.open(src_path)
+    except pikepdf.PasswordError as exc:
+        raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+    try:
+        pdfium_doc = pdfium.PdfDocument(str(src_path))
+    except pdfium.PdfiumError as exc:
+        src_pdf.close()
+        if "password" in str(exc).lower():
+            raise EncryptedPDFError(_ENCRYPTED_MSG) from exc
+        raise
     try:
         num_pages = len(src_pdf.pages)
         for page_num in range(1, num_pages + 1):
+            src_page = src_pdf.pages[page_num - 1]
             page_boxes = boxes_by_page.get(page_num)
-            if not page_boxes:
-                # Copy vectorially into fresh PDF, preserving selectable text
-                out_pdf.pages.append(src_pdf.pages[page_num - 1])
+            has_ocg = page_has_ocg(src_page, src_pdf)
+            must_rasterize = bool(page_boxes) or effective_rasterize_all or has_ocg
+
+            if not must_rasterize:
+                # Copy vectorially into fresh PDF, purging annotations by default unless --keep-links
+                out_pdf.pages.append(src_page)
                 sanitize_preserved_page(
                     out_pdf.pages[-1],
-                    strip_all_annots=False,
+                    strip_all_annots=not keep_links,
+                    keep_links=keep_links,
                     forbidden_terms=forbidden_terms_for_annots,
                 )
                 preserved_pages.append(page_num)
             else:
+                # Always render from the ORIGINAL PDF via pypdfium2 so OFF OCG layers stay invisible
                 pdfium_page = pdfium_doc[page_num - 1]
                 try:
                     fw, fh = pdfium_page.get_size()
@@ -261,14 +331,21 @@ def apply_redactions(
                 finally:
                     pdfium_page.close()
 
-                _paint_boxes_on_image(
-                    img,
-                    page_boxes,
-                    page_w=page_w,
-                    page_h=page_h,
-                    style=style,
-                    padding_pt=padding_pt,
-                )
+                if page_boxes:
+                    boxes_to_paint = _normalize_and_jitter_boxes(
+                        page_boxes,
+                        page_w=page_w,
+                        page_h=page_h,
+                        paranoid=paranoid,
+                    )
+                    _paint_boxes_on_image(
+                        img,
+                        boxes_to_paint,
+                        page_w=page_w,
+                        page_h=page_h,
+                        style=style,
+                        padding_pt=padding_pt,
+                    )
                 _append_raster_page(out_pdf, img, page_w=page_w, page_h=page_h)
                 redacted_pages.append(page_num)
 
@@ -302,6 +379,10 @@ def apply_redactions(
     if attest:
         rules_summary = ",".join(active_plan.rules_applied) if active_plan.rules_applied else "plan"
         policy_str = f"{rules_summary};style={style}"
+        if paranoid:
+            policy_str += ";paranoid=true"
+        elif rasterize_all:
+            policy_str += ";rasterize_all=true"
         with tempfile.NamedTemporaryFile(
             dir=dst_path.parent, suffix=".tmp.pdf", delete=False
         ) as tmp_file:
